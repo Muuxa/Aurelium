@@ -1,6 +1,7 @@
 package com.muuxa.aurelium.pattern;
 
 import appeng.api.inventories.InternalInventory;
+import appeng.api.stacks.AEKey;
 import com.muuxa.aurelium.AureliumConfig;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -142,7 +143,8 @@ public class PatternToolItem extends Item {
         String operation = UUID.randomUUID().toString();
         PatternToolData.setOperation(tool, operation);
         if (!PatternToolWorker.start(serverPlayer,
-                new GatherStep(copyOnly, inv, room, allowlist, tool, storedCount, operation),
+                new GatherStep(copyOnly, inv, room, allowlist, tool, storedCount,
+                        PatternToolData.payload(tool), operation),
                 operation, PROGRESS_READ, inv.size())) {
             PatternToolData.clearOperation(tool, operation);
             player.displayClientMessage(Component.translatable(
@@ -162,6 +164,7 @@ public class PatternToolItem extends Item {
         private final Predicate<ItemStack> allowlist;
         private final ItemStack tool;
         private final int storedCount;
+        private final PatternToolData.Payload existingPayload;
         private final String operation;
         private PatternContainerAccess.BulkSession session;
         private boolean walking = true;
@@ -171,13 +174,15 @@ public class PatternToolItem extends Item {
         private ServerPlayer owner;
 
         GatherStep(boolean copying, InternalInventory inv, int limit, Predicate<ItemStack> allowlist,
-                   ItemStack tool, int storedCount, String operation) {
+                   ItemStack tool, int storedCount, PatternToolData.Payload existingPayload,
+                   String operation) {
             this.copying = copying;
             this.inv = inv;
             this.limit = limit;
             this.allowlist = allowlist;
             this.tool = tool;
             this.storedCount = storedCount;
+            this.existingPayload = existingPayload;
             this.operation = operation;
         }
 
@@ -214,16 +219,24 @@ public class PatternToolItem extends Item {
                     return PatternToolWorker.Progress.DONE;
                 }
                 // Serialising + compressing the batch is the CPU-heavy half; do it off-thread.
-                ListTag existing = PatternToolData.storedTags(tool);
                 List<ItemStack> batch = gathered;
                 PatternToolWorker.submitBackground(player,
-                        () -> PatternToolData.prepareAppend(existing, batch, player.registryAccess()),
-                        prepared -> applyGather(player, existing, prepared));
+                        () -> {
+                            ListTag existing = PatternToolData.readPayload(existingPayload);
+                            return new GatherPlan(existing,
+                                    PatternToolData.prepareAppend(existing, batch, player.registryAccess()));
+                        },
+                        plan -> applyGather(player,
+                                plan == null ? null : plan.existing(),
+                                plan == null ? null : plan.prepared()));
                 return PatternToolWorker.Progress.WAITING;
             }
             // The background half already ran; nothing left to do.
             done = true;
             return PatternToolWorker.Progress.DONE;
+        }
+
+        private record GatherPlan(ListTag existing, PatternToolData.Prepared prepared) {
         }
 
         /** Runs on the server thread with the prepared payload (or {@code null} on failure). */
@@ -376,16 +389,16 @@ public class PatternToolItem extends Item {
         InternalInventory inv = PatternContainerAccess.find(level, pos, face);
         if (inv == null) return InteractionResult.PASS;
 
-        ListTag tags = PatternToolData.storedTags(tool);
-        if (tags.isEmpty()) return InteractionResult.PASS;
+        if (!PatternToolData.hasStored(tool)) return InteractionResult.PASS;
+        PatternToolData.Payload payload = PatternToolData.payload(tool);
 
         // Phase 1 counts the tool's own entries ("reading N patterns"), which is the number the
         // player recognises; the scan switches to the container's slot count afterwards.
         String operation = UUID.randomUUID().toString();
         PatternToolData.setOperation(tool, operation);
         if (!PatternToolWorker.start(serverPlayer,
-                new PasteStep(inv, level, pos, tool, tags, operation),
-                operation, PROGRESS_READ, tags.size())) {
+                new PasteStep(inv, level, pos, tool, payload, operation),
+                operation, PROGRESS_READ, Math.max(1, PatternToolData.countHint(tool)))) {
             PatternToolData.clearOperation(tool, operation);
             player.displayClientMessage(Component.translatable(
                     "item.aurelium.pattern_tool.busy"), true);
@@ -412,15 +425,26 @@ public class PatternToolItem extends Item {
         private final Level level;
         private final BlockPos pos;
         private final ItemStack tool;
-        private final ListTag tags;
+        private final PatternToolData.Payload payload;
         private final String operation;
+        /** Shared by validation, target scanning and replacement for this entire paste. */
+        private final PatternOutputs.Cache patternOutputs = new PatternOutputs.Cache();
 
         private PatternContainerAccess.TargetScan scan;
         private PatternContainerAccess.PlaceSession placeSession;
         private List<Parsed> parsedPayload;
+        private ListTag tags;
         private List<ItemStack> stored;
         private List<Integer> tagIndex;
         private boolean[] validTag;
+        private int filterCursor;
+        private int decisionCursor;
+        private boolean scanComplete;
+        private java.util.Set<AEKey> targetOutputs;
+        private final java.util.Map<ItemStack, AEKey> incomingOutputs = new java.util.IdentityHashMap<>();
+        private boolean replaceMode;
+        /** Shared across decision slices so replacement writes trigger one final refresh. */
+        private PatternContainerAccess.MutationSession replacementMutation;
         /** Tag indexes of entries that are not usable patterns: kept in the tool, never pasted. */
         private final List<Integer> invalidTagIndex = new ArrayList<>();
         private int invalid;
@@ -437,13 +461,13 @@ public class PatternToolItem extends Item {
         private int phase; // 0 = decode, 1 = scan, 2 = place, 3 = write back, 4 = done
         private boolean pendingBackground;
 
-        PasteStep(InternalInventory inv, Level level, BlockPos pos, ItemStack tool, ListTag tags,
-                  String operation) {
+        PasteStep(InternalInventory inv, Level level, BlockPos pos, ItemStack tool,
+                  PatternToolData.Payload payload, String operation) {
             this.inv = inv;
             this.level = level;
             this.pos = pos;
             this.tool = tool;
-            this.tags = tags;
+            this.payload = payload;
             this.operation = operation;
         }
 
@@ -452,7 +476,7 @@ public class PatternToolItem extends Item {
             switch (phase) {
                 case 0 -> {
                     owner = player;
-                    return decodePhase(player);
+                    return decodePhase(player, minSlots, deadline);
                 }
                 case 1 -> {
                     owner = player;
@@ -479,30 +503,39 @@ public class PatternToolItem extends Item {
             }
         }
 
-        /** Parse off-thread, then filter on this thread (pattern decoding needs the recipe manager). */
-        private PatternToolWorker.Progress decodePhase(ServerPlayer player) {
+        /** Decompress + parse off-thread, then filter in main-thread time-budgeted slices. */
+        private PatternToolWorker.Progress decodePhase(ServerPlayer player, int minSlots, long deadline) {
             if (!pendingBackground) {
                 pendingBackground = true;
                 PatternToolWorker.submitBackground(player,
-                        () -> parsePayload(tags, player),
-                        parsed -> parsedPayload = parsed);
+                        () -> parsePayload(payload, player),
+                        parsed -> {
+                            if (parsed == null) return;
+                            tags = parsed.tags();
+                            parsedPayload = parsed.entries();
+                            stored = new ArrayList<>(parsed.entries().size());
+                            tagIndex = new ArrayList<>(parsed.entries().size());
+                            validTag = new boolean[tags.size()];
+                            filterCursor = 0;
+                            PatternToolWorker.setPhase(player, PROGRESS_READ, Math.max(1, tags.size()));
+                        });
                 return PatternToolWorker.Progress.WAITING;
             }
-            pendingBackground = false;
             if (parsedPayload == null) return PatternToolWorker.Progress.DONE; // cancelled
             // The tooltip count comes from a cached int; the real list length is what actually gets
             // pasted. If an older build ever wrote them out of sync, this is where it shows up.
-            int cachedCount = PatternToolData.count(tool);
+            int cachedCount = PatternToolData.countHint(tool);
             if (cachedCount != tags.size()) {
                 LOGGER.warn("AURELIUM：样板工具计数不一致 —— 缓存 {} / 实际 {}，已按实际值处理",
                         cachedCount, tags.size());
             }
-            Decoded decoded = filterUsable(parsedPayload, tags.size(), player);
+            if (!filterUsableSlice(player, minSlots, deadline)) {
+                return PatternToolWorker.Progress.CONTINUE;
+            }
+            // A yielded validation pass must resume its cursor, not submit a fresh parse.
+            pendingBackground = false;
             parsedPayload = null;
-            stored = decoded.stacks();
-            tagIndex = decoded.tagIndex();
-            invalid = decoded.invalid();
-            validTag = decoded.validTag();
+            invalid = tags.size() - stored.size();
             invalidTagIndex.clear();
             for (int i = 0; i < validTag.length; i++) {
                 if (!validTag[i]) invalidTagIndex.add(i);
@@ -527,25 +560,48 @@ public class PatternToolItem extends Item {
             return PatternToolWorker.Progress.CONTINUE;
         }
 
+        /** Main-thread, time-budgeted validity pass; resumes from the retained cursor. */
+        private boolean filterUsableSlice(ServerPlayer player, int minSlots, long deadline) {
+            int processed = 0;
+            int floor = Math.max(1, minSlots);
+            while (filterCursor < parsedPayload.size()
+                    && (processed < floor || System.nanoTime() < deadline)) {
+                Parsed entry = parsedPayload.get(filterCursor++);
+                processed++;
+                if (PatternContainerAccess.isUsablePattern(
+                        entry.stack(), player.level(), patternOutputs)) {
+                    stored.add(entry.stack());
+                    tagIndex.add(entry.tagIndex());
+                    validTag[entry.tagIndex()] = true;
+                }
+            }
+            PatternToolWorker.setProgress(player, filterCursor);
+            return filterCursor >= parsedPayload.size();
+        }
+
         /** One sliced pass: existing outputs + the free slots a paste may use. */
         private PatternToolWorker.Progress scanPhase(ServerPlayer player, int minSlots, long deadline) {
-            if (scan == null) {
-                java.util.function.Predicate<ItemStack> allowlist =
-                        PatternContainerAccess.patternAllowlist(level.getBlockEntity(pos));
-                scan = new PatternContainerAccess.TargetScan(inv, level, allowlist);
-                // Report the size AE2 actually exposes for this container, so a mismatch with what
-                // the player expects is visible immediately instead of showing up as a stray number
-                // in the progress line.
-                player.displayClientMessage(Component.translatable(
-                        "item.aurelium.pattern_tool.container_size", inv.size()), true);
-                // Switch the line to the container dimension: the tool has been read by now.
-                PatternToolWorker.setPhase(player, PROGRESS_WRITE, inv.size());
+            if (!scanComplete) {
+                if (scan == null) {
+                    java.util.function.Predicate<ItemStack> allowlist =
+                            PatternContainerAccess.patternAllowlist(level.getBlockEntity(pos));
+                    scan = new PatternContainerAccess.TargetScan(inv, level, allowlist, patternOutputs);
+                    // Report the size AE2 actually exposes for this container, so a mismatch with what
+                    // the player expects is visible immediately instead of showing up as a stray number
+                    // in the progress line.
+                    player.displayClientMessage(Component.translatable(
+                            "item.aurelium.pattern_tool.container_size", inv.size()), true);
+                    // Switch the line to the container dimension: the tool has been read by now.
+                    PatternToolWorker.setPhase(player, PROGRESS_WRITE, inv.size());
+                }
+                boolean complete = scan.step(minSlots, deadline);
+                PatternToolWorker.setProgress(player, scan.cursor());
+                if (!complete) return PatternToolWorker.Progress.CONTINUE;
+                scan.close();
+                scanComplete = true;
+                beginDecision(player);
             }
-            boolean complete = scan.step(minSlots, deadline);
-            PatternToolWorker.setProgress(player, scan.cursor());
-            if (!complete) return PatternToolWorker.Progress.CONTINUE;
-            scan.close();
-            decidePlacement(player);
+            if (!decidePlacement(player, minSlots, deadline)) return PatternToolWorker.Progress.CONTINUE;
             if (pending.isEmpty() && duplicateIncoming.isEmpty()) {
                 // Nothing at all to place: the player was already told why.
                 return PatternToolWorker.Progress.DONE;
@@ -560,8 +616,10 @@ public class PatternToolItem extends Item {
                 reportNothingPlaced(player);
                 return PatternToolWorker.Progress.DONE;
             }
-            placeSession = new PatternContainerAccess.PlaceSession(inv, scan.allowlist(),
-                    pending, free, level);
+            // The decision pass already applied the same container-specific allowlist to every
+            // pending entry. Passing null avoids repeating that predicate for every free slot.
+            placeSession = new PatternContainerAccess.PlaceSession(inv, null,
+                    pending, free, level, incomingOutputs);
             // Count the placement phase in slots, not placed entries. When a container rejects
             // every pending pattern, no entry is consumed, but the slot cursor still advances; using
             // "placed" here made the action bar look frozen for the whole rejection scan.
@@ -591,46 +649,66 @@ public class PatternToolItem extends Item {
          * Duplicate guard + the "is there room at all?" decision, both from the single scan.
          * {@code pending} holds what may be placed; {@code duplicateIncoming} what was filtered out.
          */
-        private void decidePlacement(ServerPlayer player) {
-            java.util.Set<appeng.api.stacks.AEKey> targetOutputs = scan.outputs();
-            // The virtual target container: starts with everything already in the real container
-            // and grows as candidates are accepted. That makes batch-internal duplicates visible
-            // without ever touching the real container during the decision pass.
-            java.util.Set<appeng.api.stacks.AEKey> plannedOutputs =
-                    new java.util.HashSet<>(targetOutputs);
-            boolean replaceMode = PatternToolData.isReplaceMode(held.stack());
+        private void beginDecision(ServerPlayer player) {
+            targetOutputs = new java.util.HashSet<>(scan.outputs());
+            incomingOutputs.clear();
+            replaceMode = PatternToolData.isReplaceMode(held.stack());
+            closeReplacementMutation();
             pending.clear();
             duplicateIncoming.clear();
             disallowedIncoming.clear();
-            for (ItemStack candidate : stored) {
+            decisionCursor = 0;
+            PatternToolWorker.setPhase(player, PROGRESS_READ, Math.max(1, stored.size()));
+        }
+
+        /** Processes candidates in slices; every list below is retained in memory between ticks. */
+        private boolean decidePlacement(ServerPlayer player, int minSlots, long deadline) {
+            int processed = 0;
+            int floor = Math.max(1, minSlots);
+            while (decisionCursor < stored.size()
+                    && (processed < floor || System.nanoTime() < deadline)) {
+                ItemStack candidate = stored.get(decisionCursor++);
+                processed++;
                 if (scan.allowlist() != null && !scan.allowlist().test(candidate)) {
                     disallowedIncoming.add(candidate);
                     continue;
                 }
-                appeng.api.stacks.AEKey output = PatternOutputs.primaryOutput(candidate, level);
-                boolean duplicate = output != null && plannedOutputs.contains(output);
+                AEKey output = patternOutputs.primaryOutput(candidate, level);
+                if (output != null) incomingOutputs.put(candidate, output);
+                boolean duplicate = output != null && targetOutputs.contains(output);
                 if (duplicate && replaceMode && targetOutputs.contains(output)) {
-                    PatternContainerAccess.RemoveResult removed =
-                            PatternContainerAccess.removePrimaryOutputSlot(inv, output, level);
-                    if (removed != null) {
-                        displaced.add(removed.removed());
-                        targetOutputs.remove(output);
-                        plannedOutputs.remove(output);
-                        pending.add(candidate);
-                        plannedOutputs.add(output);
-                        // The slot just vacated is free again. The scan ran before this, so it has
-                        // to be added explicitly or the replacement would have nowhere to go.
-                        scan.addFreeSlot(removed.slot());
-                        continue;
+                    Integer slot = scan.firstSlotWithOutput(output);
+                    if (slot != null) {
+                        ItemStack current = inv.getStackInSlot(slot);
+                        if (output.equals(patternOutputs.primaryOutput(current, level))) {
+                            if (replacementMutation == null) {
+                                replacementMutation = PatternContainerAccess.beginMutation(inv);
+                            }
+                            ItemStack removed = replacementMutation.clearSlot(slot);
+                            if (removed != null) {
+                                displaced.add(removed);
+                                targetOutputs.remove(output);
+                                pending.add(candidate);
+                                scan.forgetOutputSlot(output, slot);
+                                // The slot just vacated is free again. The scan ran before this, so
+                                // it has to be added explicitly or replacement has nowhere to go.
+                                scan.addFreeSlot(slot);
+                                continue;
+                            }
+                        }
                     }
                 }
                 if (!duplicate) {
+                    // Batch duplicates are decided only after a verified write. A refused entry
+                    // must not reserve its output and suppress a later compatible alternative.
                     pending.add(candidate);
-                    if (output != null) plannedOutputs.add(output);
                     continue;
                 }
                 duplicateIncoming.add(candidate);
             }
+            PatternToolWorker.setProgress(player, decisionCursor);
+            if (decisionCursor < stored.size()) return false;
+            closeReplacementMutation();
             if (pending.isEmpty()) {
                 if (duplicateCount() == 0 && invalid == 0 && !disallowedIncoming.isEmpty()) {
                     player.displayClientMessage(Component.translatable(
@@ -641,6 +719,7 @@ public class PatternToolItem extends Item {
                             duplicatesMessage(duplicateCount(), invalid), true);
                 }
             }
+            return true;
         }
 
         /**
@@ -728,7 +807,7 @@ public class PatternToolItem extends Item {
         private byte[] pendingCompressed;
         /** Diagnostics carried from the placement phase into the final report. */
         private int refusedByContainer;
-        /** Duplicates found against each slot's physical backing container during placement. */
+        /** Duplicates of entries successfully written earlier in this paste. */
         private int duplicateBySlot;
         private boolean batchingActive;
         private boolean resolved;
@@ -794,14 +873,9 @@ public class PatternToolItem extends Item {
                             "item.aurelium.pattern_tool.rejected_by_container", refused)), true);
                     return;
                 }
-                if (duplicateCount() == 0 && invalid == 0 && disallowedIncoming.isEmpty()) {
-                    player.displayClientMessage(withReplaced(Component.translatable(
-                            "item.aurelium.pattern_tool.pasted_partial", placed, unplaced)), true);
-                } else {
-                    player.displayClientMessage(withReplaced(Component.translatable(
-                            "item.aurelium.pattern_tool.pasted_partial_dup", placed, unplaced,
-                            duplicateCount() + invalid + disallowedIncoming.size())), true);
-                }
+                player.displayClientMessage(withReplaced(Component.translatable(
+                        "item.aurelium.pattern_tool.pasted_remaining", placed, unplaced,
+                        duplicateCount(), invalid, refusedByContainer + disallowedIncoming.size())), true);
             } else if (duplicateCount() > 0 || invalid > 0) {
                 player.displayClientMessage(withReplaced(
                         duplicatesMessage(duplicateCount(), invalid)), true);
@@ -832,13 +906,11 @@ public class PatternToolItem extends Item {
                 }
                 return;
             }
-            if (duplicateCount() > 0 || invalid > 0) {
-                player.displayClientMessage(withReplaced(
-                        duplicatesMessage(duplicateCount(), invalid)), true);
-            } else if (placed < stored.size()) {
+            if (placed < stored.size() || invalid > 0) {
                 player.displayClientMessage(withReplaced(Component.translatable(
-                        "item.aurelium.pattern_tool.pasted_partial_copy", placed,
-                        stored.size() - placed)), true);
+                        "item.aurelium.pattern_tool.pasted_remaining", placed,
+                        stored.size() + invalid - placed, duplicateCount(), invalid,
+                        refusedByContainer + disallowedIncoming.size())), true);
             } else {
                 player.displayClientMessage(withReplaced(Component.translatable(
                         "item.aurelium.pattern_tool.pasted", placed)), true);
@@ -854,20 +926,30 @@ public class PatternToolItem extends Item {
 
         @Override
         public void finish() {
-            if (scan != null && !scan.isClosed()) scan.close();
-            if (!resolved && placeSession != null && !placeSession.isClosed()) {
-                placeSession.rollback();
-            }
-            if (!resolved && owner != null) {
-                dropUnrestorable(owner, displaced);
-                displaced.clear();
-            }
-            closePlaceSession();
-            if (owner != null) {
-                ToolRef current = findTool(owner, operation, tool);
-                if (current != null) {
-                    PatternToolData.clearOperation(current.stack(), operation);
-                    current.markChanged(owner);
+            try {
+                closeReplacementMutation();
+                if (scan != null && !scan.isClosed()) scan.close();
+                try {
+                    if (!resolved && placeSession != null && !placeSession.isClosed()) {
+                        placeSession.rollback();
+                    }
+                } finally {
+                    if (!resolved && owner != null) {
+                        dropUnrestorable(owner, displaced);
+                        displaced.clear();
+                    }
+                }
+            } finally {
+                try {
+                    closePlaceSession();
+                } finally {
+                    if (owner != null) {
+                        ToolRef current = findTool(owner, operation, tool);
+                        if (current != null) {
+                            PatternToolData.clearOperation(current.stack(), operation);
+                            current.markChanged(owner);
+                        }
+                    }
                 }
             }
         }
@@ -876,17 +958,23 @@ public class PatternToolItem extends Item {
             if (placeSession != null && !placeSession.isClosed()) placeSession.close();
         }
 
+        private void closeReplacementMutation() {
+            if (replacementMutation != null) {
+                replacementMutation.close();
+                replacementMutation = null;
+            }
+        }
+
         private int duplicateCount() {
             return duplicateIncoming.size() + duplicateBySlot;
         }
     }
-    /** A decoded payload: the usable stacks, the tag index each came from, and the dead count. */
-    private record Decoded(List<ItemStack> stacks, List<Integer> tagIndex, int invalid,
-                           boolean[] validTag) {
-    }
-
     /** One successfully materialised entry, remembering which tag it came from. */
     private record Parsed(int tagIndex, ItemStack stack) {
+    }
+
+    /** The background result: the raw tags are still needed for the final write-back. */
+    private record ParsedPayload(ListTag tags, List<Parsed> entries) {
     }
 
     /**
@@ -894,36 +982,18 @@ public class PatternToolItem extends Item {
      * all (blank tags, items whose mod is gone).
      *
      * <p>Nothing here touches world state: pattern decoding itself needs the server's recipe
-     * manager and therefore stays on the server thread (see {@link #filterUsable}).</p>
+     * manager and therefore stays on the server thread (see {@link #filterUsableSlice}).</p>
      */
-    private static List<Parsed> parsePayload(ListTag tags, ServerPlayer player) {
+    private static ParsedPayload parsePayload(PatternToolData.Payload payload, ServerPlayer player) {
+        ListTag tags = PatternToolData.readPayload(payload);
         List<Parsed> out = new ArrayList<>(tags.size());
         for (int i = 0; i < tags.size(); i++) {
             ItemStack parsed = ItemStack.parseOptional(player.registryAccess(), tags.getCompound(i));
             if (!parsed.isEmpty()) out.add(new Parsed(i, parsed));
         }
-        return out;
+        return new ParsedPayload(tags, out);
     }
 
-    /**
-     * Server-thread pass: keeps only entries that are real patterns. A blank, foreign or malformed
-     * entry used to be queued like any other, be refused by every slot, and make a perfectly empty
-     * container report "target is full" — it is now counted as invalid and only mentioned when
-     * there actually are any.
-     */
-    private static Decoded filterUsable(List<Parsed> parsed, int tagCount, ServerPlayer player) {
-        List<ItemStack> stacks = new ArrayList<>(parsed.size());
-        List<Integer> index = new ArrayList<>(parsed.size());
-        boolean[] validTag = new boolean[tagCount];
-        for (Parsed entry : parsed) {
-            if (!PatternContainerAccess.isUsablePattern(entry.stack(), player.level())) continue;
-            stacks.add(entry.stack());
-            index.add(entry.tagIndex());
-            validTag[entry.tagIndex()] = true;
-        }
-        int invalid = tagCount - stacks.size();
-        return new Decoded(stacks, index, invalid, validTag);
-    }
     // --- outcome messages (invalid entries are only mentioned when there are any) ------------
 
     private static Component invalidOnlyMessage(int invalid) {

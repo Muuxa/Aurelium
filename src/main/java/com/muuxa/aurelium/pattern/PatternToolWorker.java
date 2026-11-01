@@ -35,15 +35,16 @@ import java.util.concurrent.Executors;
 public final class PatternToolWorker {
 
     /** Minimum slots a job must get through per tick, so progress can never stall. */
-    public static final int MIN_SLOTS_PER_TICK = 64;
+    public static final int MIN_SLOTS_PER_TICK = 128;
 
     /**
      * Wall-clock budget for one tick's slice. A fixed slot count was far too conservative once the
      * per-slot save was removed: a 4096-slot container spent 32 ticks on nothing. With a time budget
      * a cheap container finishes in one or two ticks, while an expensive one still yields the tick
-     * after a few milliseconds instead of freezing.
+     * after a few milliseconds instead of freezing. Six milliseconds stays below a normal server
+     * tick's 50 ms budget while cutting the wait for large pattern batches substantially.
      */
-    public static final long TICK_BUDGET_NANOS = 3_000_000L;
+    public static final long TICK_BUDGET_NANOS = 6_000_000L;
 
     /** Lang keys whose first two arguments are "done" and "total". */
     public static final String PROGRESS_READ = "item.aurelium.pattern_tool.progress_read";
@@ -204,14 +205,19 @@ public final class PatternToolWorker {
                     show(player, job);
                     continue;
                 }
-                // 2) Advance the step.
-                Progress progress = job.step.tick(player, MIN_SLOTS_PER_TICK,
-                        System.nanoTime() + TICK_BUDGET_NANOS);
-                if (progress == Progress.DONE) {
-                    finish(entry.getKey(), job);
-                    continue;
-                }
-                show(player, job);
+                // 2) Advance as many adjacent phases as fit in this tick. Previously every phase
+                // transition returned to the event bus, which added a full tick between decode,
+                // scan, decision, placement and write-back even for a tiny container.
+                long deadline = System.nanoTime() + TICK_BUDGET_NANOS;
+                Progress progress;
+                do {
+                    progress = job.step.tick(player, MIN_SLOTS_PER_TICK, deadline);
+                    if (progress == Progress.DONE) {
+                        finish(entry.getKey(), job);
+                        break;
+                    }
+                } while (progress == Progress.CONTINUE && System.nanoTime() < deadline);
+                if (progress != Progress.DONE) show(player, job);
             } catch (Throwable failure) {
                 LOGGER.error("AURELIUM：样板工具的分片任务失败", failure);
                 finish(entry.getKey(), job);

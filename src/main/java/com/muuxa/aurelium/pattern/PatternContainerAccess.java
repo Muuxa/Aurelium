@@ -16,6 +16,7 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -190,7 +191,7 @@ public final class PatternContainerAccess {
         if (!ecoMachineInterfaceClass(be)) return null;
         Method count = methodBySignature(be.getClass(), "getPatternInterfaceSlotCount");
         Method get = methodBySignature(be.getClass(), "getPatternInterfaceStack");
-        Method set = declaredMethod(be.getClass(), "setPatternStack", 2);
+        Method set = declaredMethod(be.getClass(), "setPatternStack", int.class, ItemStack.class);
         Method refresh = methodBySignature(be.getClass(), "refreshPatternCatalog");
         Field refsField = cachedField(be.getClass(), "patternSlotRefs");
         if (count == null || get == null || set == null) return null;
@@ -241,7 +242,7 @@ public final class PatternContainerAccess {
                 Object value = get.invoke(host, slot);
                 return value instanceof ItemStack stack ? stack : ItemStack.EMPTY;
             } catch (Throwable ignored) {
-                return ItemStack.EMPTY;
+                throw new IllegalStateException("Cannot read ECO pattern slot " + slot, ignored);
             }
         }
 
@@ -257,7 +258,7 @@ public final class PatternContainerAccess {
                     refresh.invoke(host);
                 }
             } catch (Throwable ignored) {
-                // The caller verifies by reading the slot back, so a refused write stays uncounted.
+                throw new IllegalStateException("Cannot write ECO pattern slot " + slot, ignored);
             }
         }
 
@@ -493,18 +494,20 @@ public final class PatternContainerAccess {
             return parts;
         }
 
-        private InternalInventory part(int slot) {
-            for (int i = parts.size() - 1; i >= 0; i--) {
-                if (slot >= offsets[i]) return parts.get(i);
+        /** Finds the owning part in O(log n); multiblock views can contain many cores. */
+        private int partIndex(int slot) {
+            if (slot < 0 || slot >= size) return -1;
+            int low = 0;
+            int high = offsets.length - 1;
+            while (low <= high) {
+                int middle = (low + high) >>> 1;
+                if (offsets[middle] <= slot) {
+                    low = middle + 1;
+                } else {
+                    high = middle - 1;
+                }
             }
-            return null;
-        }
-
-        private int localSlot(int slot) {
-            for (int i = parts.size() - 1; i >= 0; i--) {
-                if (slot >= offsets[i]) return slot - offsets[i];
-            }
-            return -1;
+            return high;
         }
 
         @Override
@@ -514,34 +517,30 @@ public final class PatternContainerAccess {
 
         @Override
         public ItemStack getStackInSlot(int slot) {
-            InternalInventory part = part(slot);
-            int local = localSlot(slot);
-            if (part == null || local < 0 || local >= part.size()) return ItemStack.EMPTY;
-            return part.getStackInSlot(local);
+            int index = partIndex(slot);
+            if (index < 0) return ItemStack.EMPTY;
+            return parts.get(index).getStackInSlot(slot - offsets[index]);
         }
 
         @Override
         public void setItemDirect(int slot, ItemStack stack) {
-            InternalInventory part = part(slot);
-            int local = localSlot(slot);
-            if (part == null || local < 0 || local >= part.size()) return;
-            part.setItemDirect(local, stack);
+            int index = partIndex(slot);
+            if (index < 0) return;
+            parts.get(index).setItemDirect(slot - offsets[index], stack);
         }
 
         @Override
         public boolean isItemValid(int slot, ItemStack stack) {
-            InternalInventory part = part(slot);
-            int local = localSlot(slot);
-            if (part == null || local < 0 || local >= part.size()) return false;
-            return part.isItemValid(local, stack);
+            int index = partIndex(slot);
+            if (index < 0) return false;
+            return parts.get(index).isItemValid(slot - offsets[index], stack);
         }
 
         @Override
         public int getSlotLimit(int slot) {
-            InternalInventory part = part(slot);
-            int local = localSlot(slot);
-            if (part == null || local < 0 || local >= part.size()) return 0;
-            return part.getSlotLimit(local);
+            int index = partIndex(slot);
+            if (index < 0) return 0;
+            return parts.get(index).getSlotLimit(slot - offsets[index]);
         }
     }
 
@@ -717,11 +716,12 @@ public final class PatternContainerAccess {
     public static java.util.Set<AEKey> collectPrimaryOutputs(InternalInventory inv, Level level) {
         java.util.Set<AEKey> out = new java.util.HashSet<>();
         if (inv == null || level == null) return out;
+        PatternOutputs.Cache cache = new PatternOutputs.Cache();
         int size = inv.size();
         for (int slot = 0; slot < size; slot++) {
             ItemStack stack = inv.getStackInSlot(slot);
             if (stack == null || stack.isEmpty()) continue;
-            AEKey output = PatternOutputs.primaryOutput(stack, level);
+            AEKey output = cache.primaryOutput(stack, level);
             if (output != null) out.add(output);
         }
         return out;
@@ -749,13 +749,14 @@ public final class PatternContainerAccess {
     /** As {@link #removePrimaryOutput}, but also reports which slot was vacated. */
     public static RemoveResult removePrimaryOutputSlot(InternalInventory inv, AEKey output, Level level) {
         if (inv == null || level == null || output == null) return null;
+        PatternOutputs.Cache cache = new PatternOutputs.Cache();
         Object quiet = beginQuiet(inv);
         try {
             int size = inv.size();
             for (int slot = 0; slot < size; slot++) {
                 ItemStack stack = inv.getStackInSlot(slot);
                 if (stack == null || stack.isEmpty()) continue;
-                if (!output.equals(PatternOutputs.primaryOutput(stack, level))) continue;
+                if (!output.equals(cache.primaryOutput(stack, level))) continue;
                 inv.setItemDirect(slot, ItemStack.EMPTY);
                 if (inv.getStackInSlot(slot).isEmpty()) return new RemoveResult(stack.copy(), slot);
                 return null; // refused: treat as "could not replace"
@@ -764,6 +765,66 @@ public final class PatternContainerAccess {
             endQuiet(inv, quiet);
         }
         return null;
+    }
+
+    /** Clears a slot already identified by the in-memory target scan, with the same write verification. */
+    public static ItemStack clearSlot(InternalInventory inv, int slot) {
+        try (MutationSession mutation = beginMutation(inv)) {
+            return mutation.clearSlot(slot);
+        }
+    }
+
+    /**
+     * Keeps notification suppression and container batching open across several replacement writes.
+     * Replace mode uses one instance for the whole paste, so every displaced pattern is cleared
+     * without triggering a separate catalog rebuild and world save.
+     */
+    public static MutationSession beginMutation(InternalInventory inv) {
+        return new MutationSession(inv);
+    }
+
+    public static final class MutationSession implements AutoCloseable {
+        private final InternalInventory inv;
+        private final Object quiet;
+        private final ChangeBatch uselessBatch;
+        private final EcoInterfaceInventory ecoBulk;
+        private boolean changed;
+        private boolean closed;
+
+        private MutationSession(InternalInventory inv) {
+            this.inv = inv;
+            this.quiet = beginQuiet(inv);
+            this.uselessBatch = ChangeBatch.open(inv);
+            this.ecoBulk = inv instanceof EcoInterfaceInventory eco ? eco : null;
+            if (ecoBulk != null) ecoBulk.beginBulk();
+        }
+
+        public ItemStack clearSlot(int slot) {
+            if (inv == null || slot < 0 || slot >= inv.size()) return null;
+            ItemStack stack = inv.getStackInSlot(slot);
+            if (stack == null || stack.isEmpty()) return null;
+            ItemStack original = stack.copy();
+            changed = true;
+            try {
+                inv.setItemDirect(slot, ItemStack.EMPTY);
+            } catch (RuntimeException failure) {
+                // AE inventories store before notifying the host. A failed notification can
+                // still mean the removal happened; return its pre-write snapshot to the tool.
+                if (inv.getStackInSlot(slot).isEmpty()) return original;
+                throw failure;
+            }
+            if (!inv.getStackInSlot(slot).isEmpty()) return null;
+            return original;
+        }
+
+        @Override
+        public void close() {
+            if (closed) return;
+            closed = true;
+            if (uselessBatch != null) uselessBatch.release();
+            if (ecoBulk != null) ecoBulk.endBulk();
+            endQuiet(inv, quiet, changed);
+        }
     }
 
     /**
@@ -793,25 +854,46 @@ public final class PatternContainerAccess {
     }
 
     /**
-     * True when a stored stack is something the tools may move: an encoded AE2 pattern (item or
-     * processing) or the omniversal pattern. Blank/foreign/malformed entries are not patterns and
-     * are reported as invalid rather than being pasted (a queued invalid entry is refused by every
-     * slot, which used to make an empty container answer "target is full").
+     * True when a stored stack is something the tools may move.
+     *
+     * <p>AE2's own crafting / processing / stonecutting / smithing patterns and add-on patterns
+     * based on {@code EncodedPatternItem} (Advanced AE, AE2LT overload, AE2CS resonating) are
+     * validated through {@code PatternDetailsHelper}. Two supported families do not fit that
+     * contract:</p>
+     *
+     * <ul>
+     *   <li>Useless Mod's omniversal pattern, which is payload-backed but not an
+     *       {@code EncodedPatternItem};</li>
+     *   <li>GT's wildcard pattern, which AE2 only recognises through the wildcard mod's mixin and
+     *       expands into many generated patterns, so it has no single decodable definition.</li>
+     * </ul>
      */
     public static boolean isUsablePattern(ItemStack stack, Level level) {
+        return isUsablePattern(stack, level, null);
+    }
+
+    /** As {@link #isUsablePattern(ItemStack, Level)}, sharing this operation's decode cache. */
+    public static boolean isUsablePattern(ItemStack stack, Level level, PatternOutputs.Cache cache) {
         if (stack == null || stack.isEmpty()) return false;
-        if (isOmniversalPattern(stack)) return true;
-                try {
-            return appeng.api.crafting.PatternDetailsHelper.decodePattern(stack, level) != null;
+        if (PatternTypes.isOmniversalPattern(stack)) return true;
+        if (PatternTypes.isWildcardPattern(stack)) return true;
+        try {
+            Object details = cache != null
+                    ? cache.details(stack, level)
+                    : appeng.api.crafting.PatternDetailsHelper.decodePattern(stack, level);
+            return details != null
+                    || PatternTypes.isConfiguredOverloadPattern(stack);
         } catch (Throwable undecodable) {
-            return false;
+            // AE2LT may reject a payload whose host kind is not runnable in a normal provider. It is
+            // still an encoded pattern the tools should be able to relocate; only use the id fallback
+            // for the dedicated overload-pattern item, never for arbitrary lookalike stacks.
+            return PatternTypes.isConfiguredOverloadPattern(stack);
         }
     }
+
     /** Matches the omniversal pattern item by registry id (the class is mod-local). */
     static boolean isOmniversalPattern(ItemStack stack) {
-        if (stack == null || stack.isEmpty()) return false;
-        var id = net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(stack.getItem());
-        return id != null && id.toString().equals("useless_mod:omniversal_pattern");
+        return PatternTypes.isOmniversalPattern(stack);
     }
 
     /** Matches AE2's processing pattern ({@code ae2:processing_pattern}). */
@@ -1097,12 +1179,14 @@ public final class PatternContainerAccess {
         }).orElse(null);
     }
 
-    private static Method declaredMethod(Class<?> owner, String name, int parameterCount) {
+    private static Method declaredMethod(Class<?> owner, String name, Class<?>... parameterTypes) {
         for (Class<?> c = owner; c != null; c = c.getSuperclass()) {
-            for (Method m : c.getDeclaredMethods()) {
-                if (!m.getName().equals(name) || m.getParameterCount() != parameterCount) continue;
+            try {
+                Method m = c.getDeclaredMethod(name, parameterTypes);
                 m.setAccessible(true);
                 return m;
+            } catch (NoSuchMethodException ignored) {
+                // Continue with the superclass, without guessing between same-arity overloads.
             }
         }
         return null;
@@ -1317,14 +1401,26 @@ public final class PatternContainerAccess {
         private final ChangeBatch uselessBatch;
         private final EcoInterfaceInventory ecoBulk;
         private int cursor;
+        private boolean changed;
         private boolean closed;
 
         BulkSession(InternalInventory inv) {
+            this(inv, true);
+        }
+
+        BulkSession(InternalInventory inv, boolean writes) {
             this.inv = inv;
-            this.quiet = beginQuiet(inv);
-            this.uselessBatch = ChangeBatch.open(inv);
-            this.ecoBulk = inv instanceof EcoInterfaceInventory eco ? eco : null;
-            if (ecoBulk != null) ecoBulk.beginBulk();
+            if (writes) {
+                this.quiet = beginQuiet(inv);
+                this.uselessBatch = ChangeBatch.open(inv);
+                this.ecoBulk = inv instanceof EcoInterfaceInventory eco ? eco : null;
+                if (ecoBulk != null) ecoBulk.beginBulk();
+            } else {
+                // Read-only walks do not need notification suppression or a final host refresh.
+                this.quiet = null;
+                this.uselessBatch = null;
+                this.ecoBulk = null;
+            }
         }
 
         /** Total slots in the wrapped inventory (the denominator for progress display). */
@@ -1345,6 +1441,11 @@ public final class PatternContainerAccess {
         /** True when this container's per-slot save is being collapsed into one. */
         public boolean batched() {
             return uselessBatch != null;
+        }
+
+        /** Marks that this session successfully changed at least one slot. */
+        protected final void markChanged() {
+            changed = true;
         }
 
         /**
@@ -1375,7 +1476,7 @@ public final class PatternContainerAccess {
             // follows does not re-trigger a per-slot notification storm.
             if (uselessBatch != null) uselessBatch.release();
             if (ecoBulk != null) ecoBulk.endBulk();
-            endQuiet(inv, quiet);
+            endQuiet(inv, quiet, changed);
         }
     }
 
@@ -1387,7 +1488,7 @@ public final class PatternContainerAccess {
 
         public CutSession(InternalInventory inv, int limit,
                           java.util.function.Predicate<ItemStack> allowlist) {
-            super(inv);
+            super(inv, true);
             this.limit = limit;
             this.allowlist = allowlist;
         }
@@ -1406,7 +1507,10 @@ public final class PatternContainerAccess {
             inv.setItemDirect(slot, ItemStack.EMPTY);
             // Verified against the live view: a slot that refuses the write is never reported as
             // taken (see the one-shot cut for the reasoning).
-            if (inv.getStackInSlot(slot).isEmpty()) taken.add(stack.copy());
+            if (inv.getStackInSlot(slot).isEmpty()) {
+                taken.add(stack.copy());
+                markChanged();
+            }
         }
 
         public boolean limitReached() {
@@ -1422,7 +1526,7 @@ public final class PatternContainerAccess {
 
         public CollectSession(InternalInventory inv, int limit,
                               java.util.function.Predicate<ItemStack> allowlist) {
-            super(inv);
+            super(inv, false);
             this.limit = limit;
             this.allowlist = allowlist;
         }
@@ -1464,17 +1568,27 @@ public final class PatternContainerAccess {
     public static final class TargetScan extends BulkSession {
         private final Level level;
         private final java.util.function.Predicate<ItemStack> allowlist;
+        private final PatternOutputs.Cache patternOutputs;
         private final java.util.Set<AEKey> outputs = new java.util.HashSet<>();
+        /** Exact occupied slots for each primary output; replacement never needs another scan. */
+        private final Map<AEKey, java.util.ArrayDeque<Integer>> outputSlots =
+                new HashMap<>();
         private final List<Integer> freeSlots = new ArrayList<>();
-        /** Identity keys of stacks already decoded, so repeated patterns are parsed once. */
-        private final java.util.Set<String> seen = new java.util.HashSet<>();
+        private final java.util.Set<Integer> freeSlotSet = new java.util.HashSet<>();
         private int occupied;
 
         public TargetScan(InternalInventory inv, Level level,
                           java.util.function.Predicate<ItemStack> allowlist) {
-            super(inv);
+            this(inv, level, allowlist, new PatternOutputs.Cache());
+        }
+
+        public TargetScan(InternalInventory inv, Level level,
+                          java.util.function.Predicate<ItemStack> allowlist,
+                          PatternOutputs.Cache patternOutputs) {
+            super(inv, false);
             this.level = level;
             this.allowlist = allowlist;
+            this.patternOutputs = patternOutputs;
         }
 
         public java.util.Set<AEKey> outputs() {
@@ -1496,28 +1610,44 @@ public final class PatternContainerAccess {
             return occupied;
         }
 
+        /** First slot that held this output when scanned, or {@code null} if none remains. */
+        public Integer firstSlotWithOutput(AEKey output) {
+            java.util.ArrayDeque<Integer> slots = outputSlots.get(output);
+            return slots == null ? null : slots.peekFirst();
+        }
+
+        /** Forgets a slot after replacement has successfully vacated it. */
+        public void forgetOutputSlot(AEKey output, int slot) {
+            java.util.ArrayDeque<Integer> slots = outputSlots.get(output);
+            if (slots == null) return;
+            // Replacement always consumes the first indexed slot. Avoid a linear remove when a
+            // container contains many patterns with the same primary output.
+            if (Integer.valueOf(slot).equals(slots.peekFirst())) slots.pollFirst();
+            if (slots.isEmpty()) outputSlots.remove(output);
+        }
+
         /**
          * Records a slot that became free after the scan (replace mode vacating a duplicate's slot).
          * Without this the replacement could not reuse the slot it had just cleared.
          */
         public void addFreeSlot(int slot) {
-            if (slot >= 0 && !freeSlots.contains(slot)) freeSlots.add(slot);
+            if (slot >= 0 && freeSlotSet.add(slot)) freeSlots.add(slot);
         }
 
         @Override
         void visit(int slot) {
             ItemStack stack = inv.getStackInSlot(slot);
             if (stack == null || stack.isEmpty()) {
+                freeSlotSet.add(slot);
                 freeSlots.add(slot);
                 return;
             }
             occupied++;
-            // Decoding a pattern is the expensive half of a scan, and pattern slots are highly
-            // repetitive (a matrix typically holds the same handful of stacks many times over).
-            // Key each slot by item + components so an identical stack is decoded only once.
-            if (!seen.add(stack.getItem() + "\u0000" + stack.getComponents().toString())) return;
-            AEKey output = PatternOutputs.primaryOutput(stack, level);
-            if (output != null) outputs.add(output);
+            AEKey output = patternOutputs.primaryOutput(stack, level);
+            if (output != null) {
+                outputs.add(output);
+                outputSlots.computeIfAbsent(output, ignored -> new java.util.ArrayDeque<>()).add(slot);
+            }
         }
     }
 
@@ -1546,15 +1676,20 @@ public final class PatternContainerAccess {
          * crawl.
          */
         private final java.util.ArrayDeque<ItemStack> pending;
+        private final Map<ItemStack, AEKey> incomingOutputs;
+        private final java.util.Set<AEKey> placedOutputs = new java.util.HashSet<>();
+        private final List<ItemStack> duplicates = new ArrayList<>();
+        private final List<ItemStack> noRoom = new ArrayList<>();
         private final int[] slots;
         private int slotCursor;
-        private int consecutiveSkips;
+        /** Candidates still to try at the current slot, retained across tick slices. */
+        private int candidatesRemainingInSlot = -1;
         private int placed;
+        private boolean changed;
         private final List<Placement> placements = new ArrayList<>();
         /** Entries the container's own filter refused at least once (never placed, never consumed). */
-        private int filterRefused;
-        /** Entries skipped because the target slot's physical backing container already has that output. */
-        private int duplicateRefused;
+        private final java.util.Set<ItemStack> refused =
+                java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         private boolean closed;
 
         /** One verified write, retained so an interrupted paste can be rolled back exactly. */
@@ -1568,6 +1703,12 @@ public final class PatternContainerAccess {
          */
         public PlaceSession(InternalInventory inv, java.util.function.Predicate<ItemStack> allowlist,
                             List<ItemStack> pending, List<Integer> slots, Level level) {
+            this(inv, allowlist, pending, slots, level, Map.of());
+        }
+
+        public PlaceSession(InternalInventory inv, java.util.function.Predicate<ItemStack> allowlist,
+                            List<ItemStack> pending, List<Integer> slots, Level level,
+                            Map<ItemStack, AEKey> incomingOutputs) {
             this.inv = inv;
             this.level = level;
             this.quiet = beginQuiet(inv);
@@ -1576,6 +1717,7 @@ public final class PatternContainerAccess {
             if (ecoBulk != null) ecoBulk.beginBulk();
             this.allowlist = allowlist;
             this.pending = new java.util.ArrayDeque<>(pending);
+            this.incomingOutputs = incomingOutputs;
             this.slots = new int[slots.size()];
             for (int i = 0; i < slots.size(); i++) this.slots[i] = slots.get(i);
         }
@@ -1596,12 +1738,12 @@ public final class PatternContainerAccess {
 
         /** Entries the container itself refused — the reason a paste can place nothing at all. */
         public int filterRefused() {
-            return filterRefused;
+            return refused.size();
         }
 
-        /** Entries skipped by the target slot's physical-container duplicate guard. */
+        /** Entries skipped only after an identical output was successfully written. */
         public int duplicateRefused() {
-            return duplicateRefused;
+            return duplicates.size();
         }
 
         /** Total free slots this session may write into. */
@@ -1611,12 +1753,15 @@ public final class PatternContainerAccess {
 
         /** True when every entry found a slot. */
         public boolean pendingEmpty() {
-            return pending.isEmpty();
+            return pending.isEmpty() && duplicates.isEmpty() && noRoom.isEmpty();
         }
 
         /** Entries that could not be placed (the caller keeps them in the tool). */
         public List<ItemStack> leftover() {
-            return new ArrayList<>(pending);
+            List<ItemStack> result = new ArrayList<>(pending);
+            result.addAll(duplicates);
+            result.addAll(noRoom);
+            return result;
         }
 
         /** Entries this session has successfully written so far. */
@@ -1636,40 +1781,59 @@ public final class PatternContainerAccess {
             if (pending.isEmpty()) return true;
             int floor = Math.max(1, minSlots);
             int processed = 0;
-            while (slotCursor < slots.length
+            while (!pending.isEmpty()
                     && (processed < floor || System.nanoTime() < deadline)) {
-                // Everything found a slot: stop immediately. Without this the loop kept going,
-                // peekFirst() returned null on the next empty slot, removeFirst() threw
-                // NoSuchElementException, and the abort skipped the write-back entirely — the
-                // container kept the patterns while the tool appeared not to consume them.
-                if (pending.isEmpty()) break;
-                int slot = slots[slotCursor];
-                slotCursor++;
                 processed++;
-                if (!inv.getStackInSlot(slot).isEmpty()) continue; // taken by someone else
                 ItemStack next = pending.peekFirst();
-                if (allowlist != null && !allowlist.test(next)) {
-                    filterRefused++;
-                    // Rotate and keep scanning; bail out once every remaining entry was refused in
-                    // a row so unfillable slots can never spin forever.
-                    pending.addLast(pending.removeFirst());
-                    if (++consecutiveSkips >= pending.size()) break;
+                AEKey output = incomingOutputs.get(next);
+                if (output != null && placedOutputs.contains(output)) {
+                    duplicates.add(pending.removeFirst());
+                    refused.remove(next);
+                    if (candidatesRemainingInSlot > 0 && --candidatesRemainingInSlot == 0) {
+                        slotCursor++;
+                        candidatesRemainingInSlot = -1;
+                    }
                     continue;
                 }
-                if (!accepts(inv, slot, next)) {
-                    filterRefused++;
-                    pending.addLast(pending.removeFirst());
-                    if (++consecutiveSkips >= pending.size()) break;
+                if (slotCursor >= slots.length) {
+                    noRoom.add(pending.removeFirst());
                     continue;
                 }
-                consecutiveSkips = 0;
-                inv.setItemDirect(slot, next.copy());
-                if (inv.getStackInSlot(slot).isEmpty()) continue; // read-only/refused slot
-                pending.removeFirst();
-                placements.add(new Placement(slot, next.copy()));
-                placed++;
+                int slot = slots[slotCursor];
+                if (!inv.getStackInSlot(slot).isEmpty()) {
+                    slotCursor++;
+                    candidatesRemainingInSlot = -1;
+                    continue;
+                }
+                if (candidatesRemainingInSlot < 0) candidatesRemainingInSlot = pending.size();
+                candidatesRemainingInSlot--;
+                if ((allowlist == null || allowlist.test(next)) && accepts(inv, slot, next)) {
+                    ItemStack expected = next.copy();
+                    // Keep the rollback record before callbacks can fail after storing the item.
+                    placements.add(new Placement(slot, expected));
+                    changed = true;
+                    inv.setItemDirect(slot, next.copy());
+                    if (ItemStack.matches(expected, inv.getStackInSlot(slot))) {
+                        pending.removeFirst();
+                        refused.remove(next);
+                        placed++;
+                        if (output != null) placedOutputs.add(output);
+                        slotCursor++;
+                        candidatesRemainingInSlot = -1;
+                        continue;
+                    }
+                    placements.removeLast();
+                }
+                // A refusal must not pin the queue head or discard a slot another entry can use.
+                // Try each remaining entry once at this slot, bounded by the tick budget.
+                refused.add(next);
+                pending.addLast(pending.removeFirst());
+                if (candidatesRemainingInSlot == 0) {
+                    slotCursor++;
+                    candidatesRemainingInSlot = -1;
+                }
             }
-            return pending.isEmpty() || slotCursor >= slots.length;
+            return pending.isEmpty();
         }
 
         @Override
@@ -1681,7 +1845,7 @@ public final class PatternContainerAccess {
             // follows does not re-trigger a per-slot notification storm.
             if (uselessBatch != null) uselessBatch.release();
             if (ecoBulk != null) ecoBulk.endBulk();
-            endQuiet(inv, quiet);
+            endQuiet(inv, quiet, changed);
         }
 
         /** Removes every write made by this session that is still present unchanged. */
@@ -1695,8 +1859,8 @@ public final class PatternContainerAccess {
         if (inv == null || placements == null || placements.isEmpty()) return 0;
         Object quiet = beginQuiet(inv);
         ChangeBatch batch = ChangeBatch.open(inv);
+        int removed = 0;
         try {
-            int removed = 0;
             for (int i = placements.size() - 1; i >= 0; i--) {
                 PlaceSession.Placement placement = placements.get(i);
                 ItemStack current = inv.getStackInSlot(placement.slot());
@@ -1709,7 +1873,7 @@ public final class PatternContainerAccess {
             return removed;
         } finally {
             if (batch != null) batch.release();
-            endQuiet(inv, quiet);
+            endQuiet(inv, quiet, removed > 0);
         }
     }
 
@@ -1750,6 +1914,10 @@ public final class PatternContainerAccess {
     }
 
     private static void endQuiet(InternalInventory inv, Object token) {
+        endQuiet(inv, token, true);
+    }
+
+    private static void endQuiet(InternalInventory inv, Object token, boolean changed) {
         if (token instanceof Quiet quiet) {
             Field field = notifyField();
             if (field != null) {
@@ -1762,7 +1930,7 @@ public final class PatternContainerAccess {
                 }
             }
         }
-        refresh(inv);
+        if (changed) refresh(inv);
     }
 
     private static void releaseQuiet(Field field, List<AppEngInternalInventory> targets) {

@@ -324,6 +324,40 @@ public final class PatternToolData {
     }
 
     /**
+     * Immutable hand-off for background paste parsing. Capturing the payload is cheap and happens
+     * on the server thread; gzip inflation and ItemStack materialisation happen on the worker.
+     */
+    public record Payload(byte[] compressed, ListTag legacy) {
+    }
+
+    /** Captures the stored payload without decompressing it. */
+    public static Payload payload(ItemStack tool) {
+        CompoundTag tag = tagOf(tool);
+        if (tag.contains(KEY_COMPRESSED, Tag.TAG_BYTE_ARRAY)) {
+            byte[] compressed = tag.getByteArray(KEY_COMPRESSED);
+            return new Payload(compressed.clone(), null);
+        }
+        ListTag legacy = tag.getList(KEY, Tag.TAG_COMPOUND);
+        return new Payload(null, (ListTag) legacy.copy());
+    }
+
+    /** Reads a captured payload; intended for a worker thread. */
+    public static ListTag readPayload(Payload payload) {
+        if (payload == null) return new ListTag();
+        if (payload.compressed() != null) {
+            ListTag result = decompress(payload.compressed());
+            return result == null ? new ListTag() : result;
+        }
+        return payload.legacy() == null ? new ListTag() : payload.legacy();
+    }
+
+    /** Cheap progress estimate that never inflates the payload. */
+    public static int countHint(ItemStack tool) {
+        CompoundTag tag = tagOf(tool);
+        return tag.contains(KEY_COUNT, Tag.TAG_INT) ? Math.max(0, tag.getInt(KEY_COUNT)) : 1;
+    }
+
+    /**
      * Writes a tag list back, compressed and budget-checked. An empty list clears the payload.
      *
      * @return true when the payload was stored (or cleared)

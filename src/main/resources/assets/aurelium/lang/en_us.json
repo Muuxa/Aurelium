@@ -55,6 +55,7 @@
   "item.aurelium.pattern_tool.pasted_partial_copy": "§b✧ Pasted %s patterns§7; target full, %s not pasted (§lcopy kept in the tool§r)",
   "item.aurelium.pattern_tool.pasted_duplicates": "§e✧ %s pattern(s) share a primary output with the target container§7 — skipped and kept in the tool",
   "item.aurelium.pattern_tool.pasted_partial_dup": "§d✧ Pasted %s patterns§7; target filled up — §e%s§7 stay in the tool (%s skipped as duplicates)",
+  "item.aurelium.pattern_tool.pasted_remaining": "§d✧ Pasted %s patterns§7; %s not pasted (%s duplicate, %s invalid, %s refused); patterns remain in the tool",
   "item.aurelium.pattern_tool.reading": "§8✧ Reading %s patterns…",
   "item.aurelium.pattern_tool.busy": "§7Still reading the previous batch…",
   "item.aurelium.pattern_tool.job_locked": "§7This tool is busy and cannot be dropped or emptied until the operation finishes.",

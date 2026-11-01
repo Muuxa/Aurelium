@@ -56,6 +56,7 @@
   "item.aurelium.pattern_tool.pasted_partial_copy": "§b✧ 已贴入 %s 个样板§7；目标容器已满，还有 %s 个未贴入（§l样板仍在工具里§r，可再试）",
   "item.aurelium.pattern_tool.pasted_duplicates": "§e✧ 有 %s 个样板的主产物已存在于目标容器§7，已跳过（留在这把工具里）",
   "item.aurelium.pattern_tool.pasted_partial_dup": "§d✧ 已贴入 %s 个样板§7；目标容器已满，§e还有 %s 个§7留在工具里（其中 %s 个因主产物重复被跳过）",
+  "item.aurelium.pattern_tool.pasted_remaining": "§d✧ 已贴入 %s 个样板§7；还有 %s 个未贴入（重复 %s，失效 %s，容器拒绝 %s），样板仍在工具里",
   "item.aurelium.pattern_tool.reading": "§8✧ 正在读取 %s 个样板…",
   "item.aurelium.pattern_tool.busy": "§7上一批样板还在读取中，请稍候…",
   "item.aurelium.pattern_tool.job_locked": "§7样板正在处理中，完成前不能丢出或倒出这把工具。",
@@ -78,7 +79,7 @@
   "item.aurelium.pattern_tool.container_stats": "§d✧ 目标容器：§f%s §7格（§a空闲 %s§7 / 已用 %s）§7；本次将贴入 §f%s §7个",
   "item.aurelium.pattern_tool.batch_on": "§8 [批量写入 §a开§8]",
   "item.aurelium.pattern_tool.batch_off": "§8 [批量写入 §c关§8]",
-  "item.aurelium.pattern_tool.rejected_by_container": "§e✧ 目标容器不接受这些样板§7（%s 次被拒）§7；样板仍在工具里，未被消耗。",
+  "item.aurelium.pattern_tool.rejected_by_container": "§e✧ 目标容器不接受这些样板§7（%s 个被拒）§7；样板仍在工具里，未被消耗。",
   "item.aurelium.pattern_tool.paste_full_slots": "§7目标容器的样板槽已满§8（已用 %s / %s 格）",
   "item.aurelium.pattern_tool.paste_full": "§7目标容器的样板槽已满。",
   "item.aurelium.pattern_tool.ejected": "§7已放下 %s 个样板"
