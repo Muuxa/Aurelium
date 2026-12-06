@@ -4,7 +4,7 @@ import appeng.api.config.Actionable;
 import appeng.api.networking.security.IActionSource;
 import appeng.api.stacks.AEKey;
 import appeng.api.storage.MEStorage;
-import cn.dancingsnow.neoecoae.crafting.amount.ExactAmount;
+import cn.dancingsnow.neoecoae.grid.crafting.amount.ExactAmount;
 import com.muuxa.aurelium.storage.InfiniteCellInventory;
 import com.muuxa.aurelium.storage.VaultInventory;
 import java.math.BigInteger;

@@ -189,16 +189,26 @@ public final class PatternContainerAccess {
 
     private static InternalInventory fromEcoMachineInterface(BlockEntity be) {
         if (!ecoMachineInterfaceClass(be)) return null;
-        Method count = methodBySignature(be.getClass(), "getPatternInterfaceSlotCount");
-        Method get = methodBySignature(be.getClass(), "getPatternInterfaceStack");
-        Method set = declaredMethod(be.getClass(), "setPatternStack", int.class, ItemStack.class);
-        Method refresh = methodBySignature(be.getClass(), "refreshPatternCatalog");
-        Field refsField = cachedField(be.getClass(), "patternSlotRefs");
-        if (count == null || get == null || set == null) return null;
+        return ecoInterfaceInventory(be);
+    }
+
+    private static InternalInventory ecoInterfaceInventory(Object host) {
+        Method count = methodBySignature(host.getClass(), "getPatternInterfaceSlotCount");
+        Method get = methodBySignature(host.getClass(), "getPatternInterfaceStack");
+        Method set = declaredMethod(host.getClass(), "setPatternStack", int.class, ItemStack.class);
+        Method refresh = methodBySignature(host.getClass(), "refreshPatternCatalog");
+        Field refsField = cachedField(host.getClass(), "patternSlotRefs");
+        if (count == null || get == null) return null;
         try {
-            Object value = count.invoke(be);
+            // The count accessor materialises the mapping before the ref-based setter is resolved.
+            Object value = count.invoke(host);
             int size = value instanceof Integer i ? i : 0;
-            return size > 0 ? new EcoInterfaceInventory(be, size, get, set, refresh, refsField) : null;
+            if (size <= 0) return null;
+            if (set == null && refsField != null && refsField.get(host) instanceof List<?> refs
+                    && refs.size() == size) {
+                set = declaredMethod(host.getClass(), "setPatternStack", refs.getFirst().getClass(), ItemStack.class);
+            }
+            return set != null ? new EcoInterfaceInventory(host, size, get, set, refresh, refsField) : null;
         } catch (Throwable ignored) {
             return null;
         }
@@ -215,19 +225,40 @@ public final class PatternContainerAccess {
         private final Method get;
         private final Method set;
         private final Method refresh;
-        private final Field refsField;
+        private final List<EcoMappedSlot> mappedSlots;
+        private final List<Object> batchedBuses = new ArrayList<>();
         /** While a bulk session is open the catalog rebuild is deferred to one refresh at close. */
         private int bulkDepth;
         private boolean refreshPending;
 
         private EcoInterfaceInventory(Object host, int size, Method get, Method set, Method refresh,
-                                      Field refsField) {
+                                      Field refsField) throws ReflectiveOperationException {
             this.host = host;
             this.size = size;
             this.get = get;
             this.set = set;
             this.refresh = refresh;
-            this.refsField = refsField;
+            this.mappedSlots = new ArrayList<>();
+            if (set.getParameterTypes()[0] != int.class) {
+                if (refsField == null || !(refsField.get(host) instanceof List<?> refs) || refs.size() != size) {
+                    throw new IllegalStateException("ECO pattern mapping is unavailable");
+                }
+                Map<Object, InternalInventory> inventories = new java.util.IdentityHashMap<>();
+                for (Object ref : refs) {
+                    Object bus = invokeNoArg(ref, "bus");
+                    Object slot = invokeNoArg(ref, "slot");
+                    InternalInventory inventory = bus == null ? null : inventories.get(bus);
+                    if (inventory == null && bus != null && hasEcoBulkApi(bus)) {
+                        inventory = ecoRawInventory(bus);
+                        if (inventory != null) inventories.put(bus, inventory);
+                    }
+                    if (!(slot instanceof Integer index) || inventory == null
+                            || index < 0 || index >= inventory.size()) {
+                        throw new IllegalStateException("Invalid ECO pattern slot reference");
+                    }
+                    mappedSlots.add(new EcoMappedSlot(ref, bus, index, inventory));
+                }
+            }
         }
 
         @Override
@@ -239,6 +270,10 @@ public final class PatternContainerAccess {
         public ItemStack getStackInSlot(int slot) {
             if (slot < 0 || slot >= size) return ItemStack.EMPTY;
             try {
+                if (!mappedSlots.isEmpty()) {
+                    EcoMappedSlot mapped = mappedSlots.get(slot);
+                    return mapped.inventory().getStackInSlot(mapped.slot());
+                }
                 Object value = get.invoke(host, slot);
                 return value instanceof ItemStack stack ? stack : ItemStack.EMPTY;
             } catch (Throwable ignored) {
@@ -250,12 +285,15 @@ public final class PatternContainerAccess {
         public void setItemDirect(int slot, ItemStack stack) {
             if (slot < 0 || slot >= size) return;
             try {
-                set.invoke(host, slot, stack == null ? ItemStack.EMPTY : stack);
-                if (host instanceof BlockEntity be) be.setChanged();
+                Object address = mappedSlots.isEmpty() ? slot : mappedSlots.get(slot).reference();
+                refreshPending = true;
+                set.invoke(host, address, stack == null ? ItemStack.EMPTY : stack);
                 if (bulkDepth > 0) {
                     refreshPending = true;
-                } else if (refresh != null) {
-                    refresh.invoke(host);
+                } else {
+                    if (host instanceof BlockEntity be) be.setChanged();
+                    if (refresh != null) refresh.invoke(host);
+                    refreshPending = false;
                 }
             } catch (Throwable ignored) {
                 throw new IllegalStateException("Cannot write ECO pattern slot " + slot, ignored);
@@ -263,14 +301,37 @@ public final class PatternContainerAccess {
         }
 
         void beginBulk() {
-            bulkDepth++;
+            if (bulkDepth++ > 0) return;
+            java.util.Set<Object> visited = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+            try {
+                for (EcoMappedSlot mapped : mappedSlots) {
+                    if (!visited.add(mapped.bus())) continue;
+                    methodBySignature(mapped.bus().getClass(), ECO_BEGIN).invoke(mapped.bus());
+                    batchedBuses.add(mapped.bus());
+                }
+            } catch (ReflectiveOperationException failure) {
+                endBulk();
+                // Batching is an optimisation; verified per-slot writes still work without it.
+                bulkDepth = 1;
+            }
         }
 
         void endBulk() {
             if (bulkDepth > 0) bulkDepth--;
-            if (bulkDepth > 0 || !refreshPending) return;
+            if (bulkDepth > 0) return;
+            for (Object bus : batchedBuses) {
+                try {
+                    methodBySignature(bus.getClass(), ECO_END).invoke(bus);
+                } catch (ReflectiveOperationException failure) {
+                    // Still release the other buses and refresh the interface below.
+                    refreshPending = true;
+                }
+            }
+            batchedBuses.clear();
+            if (!refreshPending) return;
             refreshPending = false;
             try {
+                if (host instanceof BlockEntity be) be.setChanged();
                 if (refresh != null) refresh.invoke(host);
             } catch (Throwable ignored) {
                 // best effort: the catalog catches up on the next real change
@@ -279,7 +340,10 @@ public final class PatternContainerAccess {
 
         @Override
         public boolean isItemValid(int slot, ItemStack stack) {
-            return stack != null && !stack.isEmpty();
+            if (slot < 0 || slot >= size || stack == null || stack.isEmpty()) return false;
+            if (mappedSlots.isEmpty()) return true;
+            EcoMappedSlot mapped = mappedSlots.get(slot);
+            return mapped.inventory().isItemValid(mapped.slot(), stack);
         }
 
         @Override
@@ -287,6 +351,9 @@ public final class PatternContainerAccess {
             return 1;
         }
 
+    }
+
+    private record EcoMappedSlot(Object reference, Object bus, int slot, InternalInventory inventory) {
     }
 
     /** Data_Energistics Trinity pattern management controller / core / terminal partitions. */
@@ -952,6 +1019,7 @@ public final class PatternContainerAccess {
     }
 
     private static boolean hasEcoBulkApi(Object owner) {
+        if (owner == null) return false;
         Class<?> type = owner.getClass();
         return methodBySignature(type, ECO_BEGIN) != null
                 && methodBySignature(type, ECO_SET) != null
@@ -1165,6 +1233,9 @@ public final class PatternContainerAccess {
                 };
                 for (Method m : owner.getMethods()) {
                     if (!m.getName().equals(name) || m.getParameterCount() != expected) continue;
+                    if (name.equals(ECO_SET) && (m.getParameterTypes()[0] != int.class
+                            || m.getParameterTypes()[1] != ItemStack.class)) continue;
+                    if (name.equals("getPatternInterfaceStack") && m.getParameterTypes()[0] != int.class) continue;
                     if (name.equals("getTerminalPatternInventory")
                             && !InternalInventory.class.isAssignableFrom(m.getReturnType())) {
                         continue;
@@ -2021,9 +2092,11 @@ public final class PatternContainerAccess {
      * and for the multiblock cluster walk (using it).
      */
     private static Object invokeNoArg(Object owner, String name) {
+        if (owner == null) return null;
         try {
-            Method m = owner.getClass().getMethod(name);
-            if (m.getParameterCount() != 0) return null;
+            // Public record accessors can still belong to a non-public class in another mod.
+            Method m = methodBySignature(owner.getClass(), name);
+            if (m == null || m.getParameterCount() != 0) return null;
             return m.invoke(owner);
         } catch (Throwable ignored) {
             return null;

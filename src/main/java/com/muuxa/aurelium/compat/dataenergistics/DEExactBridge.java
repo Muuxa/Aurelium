@@ -13,11 +13,10 @@ import java.math.BigInteger;
  * Read-side forwarding for AURELIUM's Data_Energistics interop.
  *
  * <p>Data_Energistics discovers exact amounts through {@code ExactExtractableStorage}
- * on mounted inventories (see {@code com.fish_dan_.data_energistics.ae2.grid}). Unlike
- * NeoEcoAE it has no BigInteger insert interface — its own oversized values live in an
- * internal {@code Map<AEKey, BigInteger>} ledger behind a long insert — so this bridge is
- * deliberately read-only: it lets DE's exact accounting see the vault's real BigInteger
- * instead of a {@code long}-saturated figure.</p>
+ * on mounted inventories (see {@code com.fish_dan_.data_energistics.integration.ae.ae2.grid}). Unlike
+ * NeoEcoAE, this bridge keeps mutations on AE2's filtered long path. DE 3.4.1 also requires
+ * exact insert/extract methods: they return the actual partial transfer, capped before long
+ * conversion, without bypassing wrapper permissions or changing other mods' inventories.</p>
  *
  * <p><b>Why the fallback matters.</b> The interface is added to AE2's generic wrapper
  * base class, so it applies to every mounted inventory. DE treats any
@@ -30,7 +29,23 @@ import java.math.BigInteger;
  * <p>Only loaded when Data_Energistics is present; the mixin config is gated accordingly.</p>
  */
 public final class DEExactBridge {
+    private static final BigInteger LONG_MAX = BigInteger.valueOf(Long.MAX_VALUE);
+
     private DEExactBridge() {
+    }
+
+    public static BigInteger extractExact(MEStorage wrapper, AEKey key, BigInteger amount,
+                                          Actionable mode, IActionSource source) {
+        if (key == null || amount == null || amount.signum() <= 0) return BigInteger.ZERO;
+        long requested = amount.min(LONG_MAX).longValueExact();
+        return BigInteger.valueOf(wrapper.extract(key, requested, mode, source));
+    }
+
+    public static BigInteger insertExact(MEStorage wrapper, AEKey key, BigInteger amount,
+                                         Actionable mode, IActionSource source) {
+        if (key == null || amount == null || amount.signum() <= 0) return BigInteger.ZERO;
+        long requested = amount.min(LONG_MAX).longValueExact();
+        return BigInteger.valueOf(wrapper.insert(key, requested, mode, source));
     }
 
     /**

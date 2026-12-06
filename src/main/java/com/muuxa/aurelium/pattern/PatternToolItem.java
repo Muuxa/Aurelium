@@ -220,11 +220,12 @@ public class PatternToolItem extends Item {
                 }
                 // Serialising + compressing the batch is the CPU-heavy half; do it off-thread.
                 List<ItemStack> batch = gathered;
+                var registries = player.registryAccess();
                 PatternToolWorker.submitBackground(player,
                         () -> {
                             ListTag existing = PatternToolData.readPayload(existingPayload);
                             return new GatherPlan(existing,
-                                    PatternToolData.prepareAppend(existing, batch, player.registryAccess()));
+                                    PatternToolData.prepareAppend(existing, batch, registries));
                         },
                         plan -> applyGather(player,
                                 plan == null ? null : plan.existing(),
@@ -489,9 +490,9 @@ public class PatternToolItem extends Item {
                 case 3 -> {
                     // Anything swapped out in replace mode is written back into this tool by
                     // prepareWriteBack(), so it can be reused instead of vanishing.
-                    prepareWriteBack(player);
                     phase = 4;
-                    return PatternToolWorker.Progress.WAITING;
+                    return prepareWriteBack(player) ? PatternToolWorker.Progress.WAITING
+                            : PatternToolWorker.Progress.CONTINUE;
                 }
                 case 4 -> {
                     writeBack(player);
@@ -507,8 +508,9 @@ public class PatternToolItem extends Item {
         private PatternToolWorker.Progress decodePhase(ServerPlayer player, int minSlots, long deadline) {
             if (!pendingBackground) {
                 pendingBackground = true;
+                var registries = player.registryAccess();
                 PatternToolWorker.submitBackground(player,
-                        () -> parsePayload(payload, player),
+                        () -> parsePayload(payload, registries),
                         parsed -> {
                             if (parsed == null) return;
                             tags = parsed.tags();
@@ -748,10 +750,10 @@ public class PatternToolItem extends Item {
         }
 
         /** Cut tool: rebuild the leftover payload from the original tags and compress it off-thread. */
-        private void prepareWriteBack(ServerPlayer player) {
+        private boolean prepareWriteBack(ServerPlayer player) {
             // A copy tool normally keeps its payload untouched, but replace mode can still pull
             // old patterns out of the target. Those must be stored too ("swapped into the tool").
-            if (copyOnly && displaced.isEmpty()) return;
+            if (copyOnly && displaced.isEmpty()) return false;
             // `pending` now holds exactly the entries that did NOT land, so the rebuilt payload is
             // "unplaced + duplicates + invalid" — this is what makes a paste consume what it placed.
             java.util.IdentityHashMap<ItemStack, Integer> indexOf = new java.util.IdentityHashMap<>();
@@ -783,22 +785,27 @@ public class PatternToolItem extends Item {
             java.util.List<ItemStack> replaced = new ArrayList<>(displaced);
             replacedReturned = replaced.size();
             remainingCount = remaining.size() + replaced.size();
+            if (remainingCount == 0) {
+                pendingCompressed = new byte[0];
+                return false;
+            }
+            var registries = player.registryAccess();
             PatternToolWorker.submitBackground(player,
                     () -> {
                         ListTag combined = new ListTag();
                         for (int i = 0; i < remaining.size(); i++) combined.add(remaining.get(i));
-                        var registries = player.registryAccess();
                         for (ItemStack stack : replaced) {
                             if (stack == null || stack.isEmpty()) continue;
                             combined.add(stack.save(registries, new net.minecraft.nbt.CompoundTag()));
                         }
-                        return combined;
+                        return new PatternToolData.Prepared(combined.size(), PatternToolData.compressOnly(combined));
                     },
-                    combined -> {
-                        if (combined == null) return;
-                        remainingCount = combined.size();
-                        pendingCompressed = PatternToolData.compressOnly(combined);
+                    prepared -> {
+                        if (prepared == null) return;
+                        remainingCount = prepared.count();
+                        pendingCompressed = prepared.compressed();
                     });
+            return true;
         }
 
         private int remainingCount;
@@ -984,11 +991,12 @@ public class PatternToolItem extends Item {
      * <p>Nothing here touches world state: pattern decoding itself needs the server's recipe
      * manager and therefore stays on the server thread (see {@link #filterUsableSlice}).</p>
      */
-    private static ParsedPayload parsePayload(PatternToolData.Payload payload, ServerPlayer player) {
+    private static ParsedPayload parsePayload(PatternToolData.Payload payload,
+                                              net.minecraft.core.HolderLookup.Provider registries) {
         ListTag tags = PatternToolData.readPayload(payload);
         List<Parsed> out = new ArrayList<>(tags.size());
         for (int i = 0; i < tags.size(); i++) {
-            ItemStack parsed = ItemStack.parseOptional(player.registryAccess(), tags.getCompound(i));
+            ItemStack parsed = ItemStack.parseOptional(registries, tags.getCompound(i));
             if (!parsed.isEmpty()) out.add(new Parsed(i, parsed));
         }
         return new ParsedPayload(tags, out);

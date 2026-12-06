@@ -102,8 +102,9 @@ public class PatternToolItemBuilder extends ItemBuilder {
             if (payload == null) {
                 throw new IllegalArgumentException("Pattern tool payload is too large or cannot be encoded");
             }
-        } else {
+        } else if (toolPayload != null) {
             payload = PatternToolData.payloadTag(toolPayload);
+            if (payload == null) throw new IllegalArgumentException("Invalid or oversized pattern payload");
         }
         if (payload != null) data.merge(payload);
         PatternToolData.putReplaceMode(data, replaceMode);

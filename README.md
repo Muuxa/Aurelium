@@ -67,6 +67,13 @@ Aurelium 是一个樱粉主题的 **Applied Energistics 2** 扩展，围绕“�
 
 需要 Java 21。
 
+2026-12-06 的开发源码按本机 Test 包核对并更新了编译依赖：AE2 19.2.20、
+KubeJS 2101.7.2-build.381、NeoEcoAE 21.3.0、Data Energistics 3.4.1、AE2LT 2.1.4-beta3。
+ECO 通讯接口与精确计数桥、数据能源精确计数接口已按这些 JAR 调整；
+编译和独立回归通过不等于整个整合包已启动验收。可选联动不是强制前置。
+NeoForge 编译基线仍为21.1.248，元数据不锁定该版本或Test包的21.1.268。
+本地详情见 `docs/HANDOFF_2026-12-06_TESTPACK_COMPAT.md`。
+
 ---
 
 ## 安装
@@ -85,6 +92,11 @@ gradlew.bat build     # Windows
 ```
 
 产物在 `build/libs/`。`libs/` 里的 jar 只是**编译期**依赖（`compileOnly`），不会被打进成品 jar，也不是运行前置。
+
+日常检查可运行 `gradlew.bat compileJava processResources check`。
+另有只读的目标包接口检查：
+`gradlew.bat compatibilityRegression "-PcompatModsDir=D:/PCL2/.minecraft/versions/Test/mods"`。
+它检查实际 JAR 的接口和 Mixin 目标契约，不会启动或修改该游戏实例。
 
 ---
 
@@ -171,4 +183,5 @@ public static final DeferredItem<PatternToolItem> AUTO_CUT_TOOL =
 
 - 宝匣的数量存储无上限，但 AE2 单次传输接口仍是 `long`：单次调用的上限不变，累计数量可以超过 `long`。
 - 之前的“2i”彩蛋内容已从本模组移除，独立为 **II Technology**（`iitechnology`）这个单独 mod。
+- 五阶樱花空白模块/样板总成及约束外壳/玻璃已于2026-12-06从本地开发版拆出为 **Sakura Technology**（游戏内 **Sakura Tech**，`ae2st`），不再由 Aurelium 注册。Aurelium 的 OI 端口仍保留，并使用发布版0.8.31-beta贴图；新模组另有使用新贴图的“樱华IO端口”。两者独立，旧测试存档的樱花方块暂无自动 ID 迁移。
 - 使用前请备份存档；边界场景（超大数值、跨模组联动）欢迎反馈崩溃报告与复现步骤。

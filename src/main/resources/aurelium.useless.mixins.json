@@ -6,7 +6,8 @@
   "compatibilityLevel": "JAVA_21",
   "mixins": [
     "ConstructionWandLogicMixin",
-    "ConstructionWandSavedBlockMixin"
+    "ConstructionWandSavedBlockMixin",
+    "ConstructionWandWrenchMixin"
   ],
   "injectors": {
     "defaultRequire": 1

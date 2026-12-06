@@ -12,6 +12,7 @@ import appeng.api.networking.ticking.TickingRequest;
 import appeng.api.stacks.AEKey;
 import appeng.api.storage.StorageCells;
 import appeng.api.storage.cells.StorageCell;
+import appeng.block.storage.IOPortBlock;
 import appeng.blockentity.storage.IOPortBlockEntity;
 import appeng.me.helpers.MachineSource;
 import appeng.util.inv.AppEngInternalInventory;
@@ -19,6 +20,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntityType;
 import net.minecraft.world.level.block.state.BlockState;
 
@@ -105,11 +107,34 @@ public class TileAdvanceIOPort extends IOPortBlockEntity {
         return new TickingRequest(1, 1, false);
     }
 
+    public static void serverTick(Level level, BlockPos pos, BlockState state, IOPortBlockEntity entity) {
+        // Frequency retries must keep running while AE2 sleeps an empty or disconnected port.
+        if (!level.isClientSide && entity instanceof TileAdvanceIOPort port && !port.isRemoved()) {
+            com.muuxa.aurelium.compat.ae2lt.AE2LTFrequencyHooks.tick(port);
+            // Removing a virtual link need not emit an in-world connection notification.
+            if (port.getBlockState().getValue(IOPortBlock.POWERED) != port.isActive()) {
+                port.markForUpdate();
+            }
+        }
+    }
+
+    private boolean hasNetworkConnection() {
+        IGridNode node = getMainNode().getNode();
+        return node != null && !node.getConnections().isEmpty();
+    }
+
+    @Override
+    public boolean isActive() {
+        if (level == null || level.isClientSide) {
+            return super.isActive();
+        }
+        // A detached AE2 node retains buffer energy; that is not a network connection.
+        return hasNetworkConnection() && super.isActive();
+    }
+
     @Override
     public TickRateModulation tickingRequest(IGridNode node, int ticksSinceLastCall) {
-        // AE2 Lightning Tech frequency binding (no-op without the mod).
-        com.muuxa.aurelium.compat.ae2lt.AE2LTFrequencyHooks.tick(this);
-        if (!this.getMainNode().isActive()) {
+        if (!hasNetworkConnection() || !this.getMainNode().isActive()) {
             return TickRateModulation.IDLE;
         }
         IGrid grid = this.getMainNode().getGrid();

@@ -3,6 +3,7 @@ package com.muuxa.aurelium.storage;
 import appeng.api.stacks.AEFluidKey;
 import appeng.api.stacks.AEItemKey;
 import appeng.api.stacks.AEKey;
+import com.muuxa.aurelium.pattern.PatternToolData;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
@@ -72,7 +73,8 @@ public final class KeyCodec {
         }
         if (token.startsWith(KEY_PREFIX)) {
             try {
-                TagParser.parseTag(token.substring(KEY_PREFIX.length()).trim());
+                CompoundTag tag = TagParser.parseTag(token.substring(KEY_PREFIX.length()).trim());
+                unpackToolPayload(tag);
                 return true;
             } catch (Exception malformed) {
                 return false;
@@ -191,22 +193,26 @@ public final class KeyCodec {
 
     /**
      * Restores the gzip byte array that {@link #packToolPayload} converted, so the resulting item
-     * is byte-for-byte what the tool originally carried. A malformed Base64 body is dropped here
-     * (the item then arrives without a payload) rather than aborting the whole import.
+     * retains its payload. Reject the entire token on invalid input, never import an empty tool
+     * in place of the requested stash. Other item types are not affected.
      */
     private static void unpackToolPayload(CompoundTag tag) {
         if (!isToolTag(tag)) return;
-        CompoundTag holder = findPayloadHolder(tag, PAYLOAD_B64_KEY, net.minecraft.nbt.Tag.TAG_STRING);
-        if (holder == null) return;
-        String encoded = holder.getString(PAYLOAD_B64_KEY);
-        holder.remove(PAYLOAD_B64_KEY);
-        try {
-            byte[] payload = java.util.Base64.getDecoder().decode(encoded);
-            if (payload.length > 0) {
-                holder.put(PAYLOAD_KEY, new net.minecraft.nbt.ByteArrayTag(payload));
+        unpackPayloadFields(tag);
+    }
+
+    private static void unpackPayloadFields(CompoundTag holder) {
+        if (holder.contains(PAYLOAD_B64_KEY)) {
+            if (!holder.contains(PAYLOAD_B64_KEY, net.minecraft.nbt.Tag.TAG_STRING)) {
+                throw new IllegalArgumentException("Pattern payload must be Base64 text");
             }
-        } catch (IllegalArgumentException malformed) {
-            // leave the payload absent; the tool simply imports empty rather than garbage
+            CompoundTag payload = PatternToolData.payloadTag(holder.getString(PAYLOAD_B64_KEY));
+            if (payload == null) throw new IllegalArgumentException("Invalid or oversized pattern payload");
+            holder.remove(PAYLOAD_B64_KEY);
+            holder.merge(payload);
+        }
+        for (String key : holder.getAllKeys()) {
+            if (holder.get(key) instanceof CompoundTag nested) unpackPayloadFields(nested);
         }
     }
 

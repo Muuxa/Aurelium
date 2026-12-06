@@ -3,9 +3,9 @@
   "textures": {
     "back": "aurelium:block/advance_io_port_back",
     "bottom": "aurelium:block/advance_io_port_bottom",
-    "top": "aurelium:block/advance_io_port_top",
-    "particle": "aurelium:block/advance_io_port_front",
-    "front": "aurelium:block/advance_io_port_front",
+    "top": "aurelium:block/advance_io_port_front",
+    "particle": "aurelium:block/advance_io_port_top",
+    "front": "aurelium:block/advance_io_port_top",
     "side": "aurelium:block/advance_io_port_side"
   },
   "elements": [

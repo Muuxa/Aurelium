@@ -102,6 +102,9 @@ public final class PatternToolWorker {
         volatile boolean cancelled;
         final Object lock = new Object();
         boolean finished;
+        int sliceTick = Integer.MIN_VALUE;
+        long sliceRemaining;
+        int shownTick = Integer.MIN_VALUE;
 
         Job(Step step, String operation, String progressKey, int total) {
             this.step = step;
@@ -132,7 +135,13 @@ public final class PatternToolWorker {
     public static boolean start(ServerPlayer player, Step step, String operation,
                                 String progressKey, int total) {
         Job job = new Job(step, operation, progressKey, Math.max(1, total));
-        return JOBS.putIfAbsent(player.getUUID(), job) == null;
+        MinecraftServer server = player.getServer();
+        if (server == null || !server.isSameThread()) {
+            throw new IllegalStateException("Pattern jobs must start on the server thread");
+        }
+        if (JOBS.putIfAbsent(player.getUUID(), job) != null) return false;
+        advance(player, player.getUUID(), job, server.getTickCount());
+        return true;
     }
 
     /**
@@ -156,7 +165,7 @@ public final class PatternToolWorker {
 
     /**
      * Runs {@code work} on a worker thread and schedules {@code done} to run on the server thread on
-     * a following tick, after which the owning step's {@link Step#tick} is called again.
+     * the server executor, after which the owning step's {@link Step#tick} is called again.
      *
      * <p>Must be called from the server thread (from inside a step).</p>
      */
@@ -164,6 +173,11 @@ public final class PatternToolWorker {
                                             java.util.function.Consumer<T> done) {
         Job job = JOBS.get(player.getUUID());
         if (job == null) return;
+        MinecraftServer server = player.getServer();
+        if (server == null || !server.isSameThread()) {
+            throw new IllegalStateException("Background work must be submitted by the server thread");
+        }
+        UUID id = player.getUUID();
         job.waiting = true;
         WORKER.submit(() -> {
             T value;
@@ -178,6 +192,8 @@ public final class PatternToolWorker {
                 if (job.cancelled || job.finished) return; // job ended: nothing will read the result
                 job.apply = () -> done.accept(result);
             }
+            // Wake the main thread when ready; Post tick remains the fallback for exhausted slices.
+            server.execute(() -> resume(server, id, job));
         });
     }
 
@@ -186,41 +202,60 @@ public final class PatternToolWorker {
         if (JOBS.isEmpty()) return;
         MinecraftServer server = event.getServer();
         for (Map.Entry<UUID, Job> entry : new ArrayList<>(JOBS.entrySet())) {
-            Job job = entry.getValue();
-            ServerPlayer player = server.getPlayerList().getPlayer(entry.getKey());
-            if (player == null) {
-                abandon(entry.getKey(), job);
-                continue;
+            resume(server, entry.getKey(), entry.getValue());
+        }
+    }
+
+    private static void resume(MinecraftServer server, UUID id, Job job) {
+        if (JOBS.get(id) != job) return;
+        ServerPlayer player = server.getPlayerList().getPlayer(id);
+        if (player == null) {
+            abandon(id, job);
+        } else {
+            advance(player, id, job, server.getTickCount());
+        }
+    }
+
+    private static void advance(ServerPlayer player, UUID id, Job job, int tick) {
+        if (JOBS.get(id) != job || job.cancelled) return;
+        if (job.sliceTick != tick) {
+            job.sliceTick = tick;
+            job.sliceRemaining = TICK_BUDGET_NANOS;
+        }
+        long started = System.nanoTime();
+        try {
+            if (job.sliceRemaining <= 0) return;
+            Runnable apply;
+            synchronized (job.lock) {
+                apply = job.apply;
+                job.apply = null;
             }
-            try {
-                // 1) Apply a finished background value (if any) before deciding what to do next.
-                Runnable apply = job.apply;
-                if (apply != null) {
-                    job.apply = null;
-                    job.waiting = false;
-                    apply.run();
-                } else if (job.waiting) {
-                    // Still computing: keep the line visible with the progress reported so far,
-                    // instead of going silent for the whole off-thread pass.
-                    show(player, job);
-                    continue;
+            if (apply != null) {
+                job.waiting = false;
+                apply.run();
+            } else if (job.waiting) {
+                return;
+            }
+            // Charge CPU time, not the time spent waiting for the background result. All wakeups
+            // in the same server tick share one budget, including the initial interaction.
+            long deadline = started + job.sliceRemaining;
+            if (System.nanoTime() >= deadline) return;
+            Progress progress;
+            do {
+                progress = job.step.tick(player, MIN_SLOTS_PER_TICK, deadline);
+                if (progress == Progress.DONE) {
+                    finish(id, job);
+                    return;
                 }
-                // 2) Advance as many adjacent phases as fit in this tick. Previously every phase
-                // transition returned to the event bus, which added a full tick between decode,
-                // scan, decision, placement and write-back even for a tiny container.
-                long deadline = System.nanoTime() + TICK_BUDGET_NANOS;
-                Progress progress;
-                do {
-                    progress = job.step.tick(player, MIN_SLOTS_PER_TICK, deadline);
-                    if (progress == Progress.DONE) {
-                        finish(entry.getKey(), job);
-                        break;
-                    }
-                } while (progress == Progress.CONTINUE && System.nanoTime() < deadline);
-                if (progress != Progress.DONE) show(player, job);
-            } catch (Throwable failure) {
-                LOGGER.error("AURELIUM：样板工具的分片任务失败", failure);
-                finish(entry.getKey(), job);
+            } while (progress == Progress.CONTINUE && System.nanoTime() < deadline);
+        } catch (Throwable failure) {
+            LOGGER.error("AURELIUM：样板工具的分片任务失败", failure);
+            finish(id, job);
+        } finally {
+            job.sliceRemaining -= System.nanoTime() - started;
+            if (JOBS.get(id) == job && job.shownTick != tick) {
+                job.shownTick = tick;
+                show(player, job);
             }
         }
     }
@@ -233,7 +268,7 @@ public final class PatternToolWorker {
     }
 
     private static void finish(UUID id, Job job) {
-        JOBS.remove(id);
+        JOBS.remove(id, job);
         cleanup(job);
     }
 
@@ -244,7 +279,7 @@ public final class PatternToolWorker {
      */
     private static void abandon(UUID id, Job job) {
         job.cancelled = true;
-        JOBS.remove(id);
+        JOBS.remove(id, job);
         cleanup(job);
     }
 

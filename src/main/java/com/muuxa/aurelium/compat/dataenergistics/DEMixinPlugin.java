@@ -13,7 +13,8 @@ import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
  * defence; this plugin is the second.
  */
 public final class DEMixinPlugin implements IMixinConfigPlugin {
-    private static final String DE = "com/fish_dan_/data_energistics/ae2/grid/ExactExtractableStorage.class";
+    private static final String DE =
+            "com/fish_dan_/data_energistics/integration/ae/ae2/grid/ExactExtractableStorage.class";
 
     @Override
     public void onLoad(String mixinPackage) {
@@ -26,7 +27,9 @@ public final class DEMixinPlugin implements IMixinConfigPlugin {
 
     @Override
     public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
-        return getClass().getClassLoader().getResource(DE) != null;
+        return getClass().getClassLoader().getResource(DE) != null
+                && getClass().getClassLoader().getResource(
+                "com/fish_dan_/data_energistics/integration/ae/ae2/grid/UnlimitedExtractableStorage.class") != null;
     }
 
     @Override

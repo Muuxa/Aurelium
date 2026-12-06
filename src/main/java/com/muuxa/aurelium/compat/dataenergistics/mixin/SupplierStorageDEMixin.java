@@ -1,11 +1,12 @@
 package com.muuxa.aurelium.compat.dataenergistics.mixin;
 
+import appeng.api.config.Actionable;
 import appeng.api.networking.security.IActionSource;
 import appeng.api.stacks.AEKey;
 import appeng.api.storage.MEStorage;
 import appeng.api.storage.SupplierStorage;
-import com.fish_dan_.data_energistics.ae2.grid.ExactExtractableStorage;
-import com.fish_dan_.data_energistics.ae2.grid.UnlimitedExtractableStorage;
+import com.fish_dan_.data_energistics.integration.ae.ae2.grid.ExactExtractableStorage;
+import com.fish_dan_.data_energistics.integration.ae.ae2.grid.UnlimitedExtractableStorage;
 import com.muuxa.aurelium.compat.dataenergistics.DEExactBridge;
 import java.math.BigInteger;
 import java.util.function.Supplier;
@@ -32,5 +33,15 @@ public abstract class SupplierStorageDEMixin implements ExactExtractableStorage,
     @Override
     public boolean supportsUnlimitedExtraction(AEKey key, IActionSource source) {
         return DEExactBridge.supportsUnlimitedExtraction(this.supplier.get(), key, source);
+    }
+
+    @Override
+    public BigInteger extractExact(AEKey key, BigInteger amount, Actionable mode, IActionSource source) {
+        return DEExactBridge.extractExact((MEStorage) this, key, amount, mode, source);
+    }
+
+    @Override
+    public BigInteger insertExact(AEKey key, BigInteger amount, Actionable mode, IActionSource source) {
+        return DEExactBridge.insertExact((MEStorage) this, key, amount, mode, source);
     }
 }

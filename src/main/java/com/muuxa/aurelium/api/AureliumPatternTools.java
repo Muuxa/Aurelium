@@ -135,8 +135,9 @@ public final class AureliumPatternTools {
                 if (payload == null) {
                     throw new IllegalArgumentException("Pattern tool payload is too large or cannot be encoded");
                 }
-            } else if (base64Payload != null && !base64Payload.isBlank()) {
+            } else if (base64Payload != null) {
                 payload = PatternToolData.payloadTag(base64Payload);
+                if (payload == null) throw new IllegalArgumentException("Invalid or oversized pattern payload");
             }
             if (payload != null) data.merge(payload);
             PatternToolData.putReplaceMode(data, replaceMode);

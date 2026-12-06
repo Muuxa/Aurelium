@@ -13,8 +13,14 @@ import net.minecraft.world.item.component.CustomData;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.BufferedInputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.FilterInputStream;
+import java.io.FilterOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.zip.GZIPInputStream;
@@ -74,6 +80,10 @@ public final class PatternToolData {
      * {@link #compressedSize} is checked before every cut so an oversized tool can never be built.
      */
     public static final int MAX_COMPRESSED_BYTES = 1_500_000;
+    public static final int MAX_BASE64_CHARS = ((MAX_COMPRESSED_BYTES + 2) / 3) * 4;
+    /** Separate wire and allocation budgets: small gzip data must not expand without bounds. */
+    public static final int MAX_EXPANDED_BYTES = 32 * 1024 * 1024;
+    public static final long MAX_NBT_BYTES = 128L * 1024 * 1024;
 
     private PatternToolData() {
     }
@@ -100,7 +110,7 @@ public final class PatternToolData {
      * interacts with, and is simply absent (0) until then.</p>
      */
     public static int invalidCount(ItemStack tool) {
-        CompoundTag tag = tagOf(tool);
+        CompoundTag tag = readTag(tool);
         return tag.contains(KEY_INVALID, Tag.TAG_INT) ? tag.getInt(KEY_INVALID) : 0;
     }
 
@@ -128,7 +138,7 @@ public final class PatternToolData {
 
     /** The operation marker, or {@code null} when this tool is not part of a running job. */
     public static String operation(ItemStack tool) {
-        CompoundTag tag = tagOf(tool);
+        CompoundTag tag = readTag(tool);
         return tag.contains(KEY_OPERATION, Tag.TAG_STRING) ? tag.getString(KEY_OPERATION) : null;
     }
 
@@ -142,7 +152,7 @@ public final class PatternToolData {
      * inflating legacy payloads that predate {@link #KEY_COUNT}.
      */
     public static int count(ItemStack tool) {
-        CompoundTag tag = tagOf(tool);
+        CompoundTag tag = readTag(tool);
         if (tag.contains(KEY_COUNT, Tag.TAG_INT)) return tag.getInt(KEY_COUNT);
         if (tag.contains(KEY_COMPRESSED, Tag.TAG_BYTE_ARRAY)) {
             return readList(tag).size();
@@ -332,7 +342,7 @@ public final class PatternToolData {
 
     /** Captures the stored payload without decompressing it. */
     public static Payload payload(ItemStack tool) {
-        CompoundTag tag = tagOf(tool);
+        CompoundTag tag = readTag(tool);
         if (tag.contains(KEY_COMPRESSED, Tag.TAG_BYTE_ARRAY)) {
             byte[] compressed = tag.getByteArray(KEY_COMPRESSED);
             return new Payload(compressed.clone(), null);
@@ -346,14 +356,15 @@ public final class PatternToolData {
         if (payload == null) return new ListTag();
         if (payload.compressed() != null) {
             ListTag result = decompress(payload.compressed());
-            return result == null ? new ListTag() : result;
+            if (result == null) throw new IllegalArgumentException("Invalid or oversized pattern payload");
+            return result;
         }
         return payload.legacy() == null ? new ListTag() : payload.legacy();
     }
 
     /** Cheap progress estimate that never inflates the payload. */
     public static int countHint(ItemStack tool) {
-        CompoundTag tag = tagOf(tool);
+        CompoundTag tag = readTag(tool);
         return tag.contains(KEY_COUNT, Tag.TAG_INT) ? Math.max(0, tag.getInt(KEY_COUNT)) : 1;
     }
 
@@ -388,8 +399,13 @@ public final class PatternToolData {
      */
     public static int appendToStored(ItemStack tool, List<ItemStack> additions,
                                      HolderLookup.Provider registries) {
+        ListTag existing;
+        try {
+            existing = readPayload(payload(tool));
+        } catch (IllegalArgumentException invalid) {
+            return -1; // Never replace an unreadable stash with just the new additions.
+        }
         setInvalidCount(tool, 0); // additions change the payload; recount on the next paste
-        ListTag existing = storedTags(tool);
         ListTag added = encode(additions, registries);
         if (added.isEmpty()) return 0;
 
@@ -538,13 +554,13 @@ public final class PatternToolData {
 
     /** Whether the stack carries any stored patterns (either format). */
     public static boolean hasStored(ItemStack tool) {
-        CompoundTag tag = tagOf(tool);
+        CompoundTag tag = readTag(tool);
         return tag.contains(KEY_COMPRESSED, Tag.TAG_BYTE_ARRAY) || tag.contains(KEY, Tag.TAG_LIST);
     }
 
     /** Whether the stack still uses the legacy uncompressed format. */
     public static boolean isLegacyFormat(ItemStack tool) {
-        CompoundTag tag = tagOf(tool);
+        CompoundTag tag = readTag(tool);
         return !tag.contains(KEY_COMPRESSED, Tag.TAG_BYTE_ARRAY) && tag.contains(KEY, Tag.TAG_LIST);
     }
 
@@ -603,7 +619,7 @@ public final class PatternToolData {
      * thousand patterns carries tens of kilobytes of gzip data, which would balloon into hundreds
      * of kilobytes inside a single KubeJS string literal — beyond what a sane script file (and the
      * command output line) should carry. Base64 costs 4 characters per 3 bytes and stays on one
-     * line, and {@link #fromBase64Payload} restores the exact bytes.</p>
+     * line, and {@link #applyBase64Payload} restores the exact bytes.</p>
      *
      * @return Base64 of the stored payload, or {@code null} when the tool holds no patterns
      */
@@ -646,10 +662,13 @@ public final class PatternToolData {
      * {@link #applyBase64Payload}.
      */
     public static CompoundTag payloadTag(String base64) {
-        if (base64 == null || base64.isBlank()) return null;
+        // Bound before trim/decode can allocate a copy; retain modest surrounding whitespace.
+        if (base64 == null || base64.length() > MAX_BASE64_CHARS + 64) return null;
+        String encoded = base64.trim();
+        if (encoded.isEmpty() || encoded.length() > MAX_BASE64_CHARS) return null;
         byte[] payload;
         try {
-            payload = java.util.Base64.getDecoder().decode(base64.trim());
+            payload = java.util.Base64.getDecoder().decode(encoded);
         } catch (IllegalArgumentException malformed) {
             return null;
         }
@@ -700,7 +719,7 @@ public final class PatternToolData {
 
     /** Whether this tool replaces same-primary-output patterns on paste. Default {@code false}. */
     public static boolean isReplaceMode(ItemStack tool) {
-        return tagOf(tool).getBoolean(KEY_REPLACE);
+        return readTag(tool).getBoolean(KEY_REPLACE);
     }
 
     /** Sets the replace-on-paste flag (persisted in the tool's own data). */
@@ -729,10 +748,14 @@ public final class PatternToolData {
 
     private static byte[] compress(ListTag list) {
         try {
+            // Keep locally produced data below the reader's allocation budget with headroom.
+            int estimated = list.sizeInBytes();
+            if (estimated < 0 || estimated > MAX_NBT_BYTES / 2) return null;
             CompoundTag wrapper = new CompoundTag();
             wrapper.put("l", list);
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-            try (DataOutputStream out = new DataOutputStream(new GZIPOutputStream(bytes))) {
+            try (DataOutputStream out = new DataOutputStream(
+                    new LimitedOutput(new GZIPOutputStream(bytes), MAX_EXPANDED_BYTES))) {
                 NbtIo.write(wrapper, out);
             }
             return bytes.toByteArray();
@@ -742,14 +765,78 @@ public final class PatternToolData {
     }
 
     private static ListTag decompress(byte[] compressed) {
+        if (compressed == null || compressed.length == 0 || compressed.length > MAX_COMPRESSED_BYTES) return null;
         try (DataInputStream in = new DataInputStream(
-                new GZIPInputStream(new ByteArrayInputStream(compressed)))) {
-            CompoundTag wrapper = NbtIo.read(in, NbtAccounter.unlimitedHeap());
+                new BufferedInputStream(new LimitedInput(
+                        new GZIPInputStream(new ByteArrayInputStream(compressed)), MAX_EXPANDED_BYTES)))) {
+            CompoundTag wrapper = NbtIo.read(in, NbtAccounter.create(MAX_NBT_BYTES));
             Tag list = wrapper.get("l");
-            return list instanceof ListTag lt ? lt : null;
+            if (!(list instanceof ListTag lt) || (!lt.isEmpty() && lt.getElementType() != Tag.TAG_COMPOUND)) {
+                return null;
+            }
+            // Reach gzip EOF to validate its CRC/trailer, and reject a second NBT/trailing content.
+            return in.read() == -1 ? lt : null;
         } catch (Exception failure) {
             return null;
         }
+    }
+
+    private static final class LimitedInput extends FilterInputStream {
+        private long remaining;
+
+        LimitedInput(InputStream in, long limit) {
+            super(in);
+            remaining = limit;
+        }
+
+        @Override
+        public int read() throws IOException {
+            int value = in.read();
+            if (value != -1 && --remaining < 0) throw new IOException("Pattern payload expansion limit exceeded");
+            return value;
+        }
+
+        @Override
+        public int read(byte[] bytes, int offset, int length) throws IOException {
+            int count = in.read(bytes, offset, (int) Math.min(length, remaining + 1));
+            if (count > 0 && (remaining -= count) < 0) throw new IOException("Pattern payload expansion limit exceeded");
+            return count;
+        }
+
+        @Override
+        public long skip(long count) throws IOException {
+            long skipped = in.skip(Math.min(Math.max(0, count), remaining));
+            remaining -= skipped;
+            return skipped;
+        }
+    }
+
+    private static final class LimitedOutput extends FilterOutputStream {
+        private long remaining;
+
+        LimitedOutput(OutputStream out, long limit) {
+            super(out);
+            remaining = limit;
+        }
+
+        @Override
+        public void write(int value) throws IOException {
+            if (--remaining < 0) throw new IOException("Pattern payload expansion limit exceeded");
+            out.write(value);
+        }
+
+        @Override
+        public void write(byte[] bytes, int offset, int length) throws IOException {
+            if ((remaining -= length) < 0) throw new IOException("Pattern payload expansion limit exceeded");
+            out.write(bytes, offset, length);
+        }
+    }
+
+    /** Read-only view: never mutate or retain any child; async payloads clone their data. */
+    @SuppressWarnings("deprecation")
+    private static CompoundTag readTag(ItemStack tool) {
+        CustomData data = tool.get(DataComponents.CUSTOM_DATA);
+        return data == null ? new CompoundTag() : data.getUnsafe();
     }
 
     private static CompoundTag tagOf(ItemStack tool) {

@@ -102,3 +102,17 @@ tasks.register('patternRegression', JavaExec) {
     doFirst { workingDir.mkdirs() }
 }
 tasks.named('check') { dependsOn tasks.named('patternRegression') }
+
+// Opt-in contract checks read the supplied pack's JARs without loading or modifying the pack.
+tasks.register('compatibilityRegression', JavaExec) {
+    dependsOn tasks.named('regressionClasses')
+    classpath = tasks.named('patternRegression').get().classpath
+    mainClass = 'com.muuxa.aurelium.compat.TestPackCompatibilityRegression'
+    javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(21) }
+    doFirst {
+        if (!project.hasProperty('compatModsDir')) {
+            throw new GradleException('Supply -PcompatModsDir=<pack mods directory>')
+        }
+        args project.property('compatModsDir')
+    }
+}

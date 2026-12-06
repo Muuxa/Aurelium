@@ -51,7 +51,7 @@ public final class AureliumIOPorts {
                 @SuppressWarnings("unchecked")
                 BlockEntityType<appeng.blockentity.storage.IOPortBlockEntity> beType =
                         (BlockEntityType<appeng.blockentity.storage.IOPortBlockEntity>) (BlockEntityType<?>) type;
-                ADVANCE_IO_PORT.get().setBlockEntity(beClass, beType, null, null);
+                ADVANCE_IO_PORT.get().setBlockEntity(beClass, beType, null, TileAdvanceIOPort::serverTick);
                 return type;
             });
 

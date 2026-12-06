@@ -34,11 +34,18 @@ public final class PatternPasteRegression {
         allRefused();
         exactOverload();
         ecoBridge();
+        mappedEcoBridge();
+        foreignEcoBridge();
         verifiedWrites();
         bulkPaste();
         duplicatesAfterSuccessfulWrite();
         rollback();
         mutationThenFailure();
+        PatternWorkerRegression.run();
+        OIPortModelRegression.run();
+        payloadIsolation();
+        PatternPayloadRegression.run();
+        memoryTransferProbe();
         System.out.println("Pattern paste regression tests passed");
     }
 
@@ -243,6 +250,144 @@ public final class PatternPasteRegression {
         System.out.println("PASS: actual ECO adapter handles 520 writes, one refresh, and explicit write failures");
     }
 
+    private static final class MappedEcoBus {
+        final Inventory inventory = new Inventory(260, (slot, stack) -> true);
+        int depth;
+        int begins;
+        int ends;
+        boolean failWrites;
+
+        public InternalInventory getPatternSlotInventory() { return inventory; }
+        public void beginPatternBatch() { depth++; begins++; }
+        public void endPatternBatch() { depth--; ends++; }
+        public void setPatternDirect(int slot, ItemStack stack) {
+            if (failWrites) throw new IllegalStateException("Simulated mapped write failure");
+            inventory.setItemDirect(slot, stack);
+        }
+        public void setPatternDirect(Object wrong, ItemStack stack) {
+            throw new AssertionError("Wrong ECO bus setter overload");
+        }
+    }
+
+    private record MappedEcoRef(MappedEcoBus bus, int slot) {
+    }
+
+    private static final class MappedEcoHost {
+        final MappedEcoBus first = new MappedEcoBus();
+        final MappedEcoBus second = new MappedEcoBus();
+        List<MappedEcoRef> patternSlotRefs;
+        int refreshes;
+
+        public int getPatternInterfaceSlotCount() {
+            if (patternSlotRefs == null) {
+                List<MappedEcoRef> refs = new ArrayList<>();
+                for (MappedEcoBus bus : List.of(first, second)) {
+                    for (int i = 0; i < 260; i++) refs.add(new MappedEcoRef(bus, i));
+                }
+                patternSlotRefs = List.copyOf(refs);
+            }
+            return patternSlotRefs.size();
+        }
+        public ItemStack getPatternInterfaceStack(int slot) {
+            MappedEcoRef ref = patternSlotRefs.get(slot);
+            return ref.bus().inventory.getStackInSlot(ref.slot());
+        }
+        private void setPatternStack(MappedEcoRef ref, ItemStack stack) {
+            ref.bus().setPatternDirect(ref.slot(), stack);
+        }
+        private void setPatternStack(Object wrong, ItemStack stack) {
+            throw new AssertionError("Wrong ECO interface setter overload");
+        }
+        public void refreshPatternCatalog() { refreshes++; }
+    }
+
+    private static InternalInventory mappedEcoInventory(MappedEcoHost host) throws Exception {
+        Method factory = PatternContainerAccess.class.getDeclaredMethod("ecoInterfaceInventory", Object.class);
+        factory.setAccessible(true);
+        InternalInventory inv = (InternalInventory) factory.invoke(null, host);
+        check(inv != null && inv.size() == 520, "ECO ref mapping was not resolved");
+        return inv;
+    }
+
+    private static void mappedEcoBridge() throws Exception {
+        MappedEcoHost host = new MappedEcoHost();
+        InternalInventory inv = mappedEcoInventory(host);
+        List<ItemStack> entries = new ArrayList<>();
+        List<Integer> slots = new ArrayList<>();
+        Map<ItemStack, AEKey> outputs = new IdentityHashMap<>();
+        for (int i = 0; i < 520; i++) {
+            ItemStack entry = product(i);
+            entries.add(entry);
+            slots.add(i);
+            outputs.put(entry, primary(entry, 1));
+        }
+        try (var session = new PatternContainerAccess.PlaceSession(inv, null, entries, slots, null, outputs)) {
+            finish(session);
+            check(session.placed() == 520 && session.leftover().isEmpty(), "Mapped ECO lost patterns");
+            check(host.first.depth == 1 && host.second.depth == 1 && host.refreshes == 0,
+                    "Mapped ECO batch was not held until session close");
+        }
+        check(host.first.depth == 0 && host.second.depth == 0
+                        && host.first.begins == 1 && host.second.begins == 1
+                        && host.first.ends == 1 && host.second.ends == 1 && host.refreshes == 1,
+                "Mapped ECO must close each bus once and refresh the interface once");
+        for (int i = 0; i < 520; i++) {
+            check(ItemStack.matches(entries.get(i), inv.getStackInSlot(i)), "Mapped payload changed: " + i);
+        }
+        try (var mutation = PatternContainerAccess.beginMutation(inv)) {
+            for (int i = 0; i < 520; i++) {
+                check(ItemStack.matches(entries.get(i), mutation.clearSlot(i)), "Mapped cut lost entry: " + i);
+            }
+        }
+        check(host.refreshes == 2 && host.first.depth == 0 && host.second.depth == 0,
+                "Mapped cut did not close its batches");
+        MappedEcoHost refused = new MappedEcoHost();
+        refused.first.failWrites = true;
+        try (var session = new PatternContainerAccess.PlaceSession(mappedEcoInventory(refused), null,
+                List.of(product(0)), List.of(0), null)) {
+            boolean threw = false;
+            try { session.step(1, 0); }
+            catch (IllegalStateException expected) { threw = true; }
+            check(threw && session.placed() == 0 && session.leftover().size() == 1,
+                    "Mapped ECO failure consumed a pattern");
+        }
+        check(refused.first.depth == 0 && refused.second.depth == 0,
+                "Mapped ECO error leaked a batch");
+        System.out.println("PASS: ECO 21.3 ref setter, 520 distinct outputs, two bus batches, cut and failure cleanup");
+    }
+
+    private static void foreignEcoBridge() throws Exception {
+        var host = new com.muuxa.aurelium.fixture.ForeignEcoHost();
+        host.getPatternInterfaceSlotCount();
+        var refsField = host.getClass().getDeclaredField("patternSlotRefs");
+        refsField.setAccessible(true);
+        Object ref = ((List<?>) refsField.get(host)).getFirst();
+        boolean inaccessible = false;
+        try { ref.getClass().getMethod("bus").invoke(ref); }
+        catch (IllegalAccessException expected) { inaccessible = true; }
+        check(inaccessible, "Fixture does not reproduce ECO's cross-package reflection restriction");
+        Method factory = PatternContainerAccess.class.getDeclaredMethod("ecoInterfaceInventory", Object.class);
+        factory.setAccessible(true);
+        InternalInventory inv = (InternalInventory) factory.invoke(null, host);
+        check(inv != null && inv.size() == 520,
+                "Cross-package non-public ECO record is inaccessible");
+        List<ItemStack> entries = new ArrayList<>();
+        List<Integer> slots = new ArrayList<>();
+        for (int i = 0; i < 520; i++) { entries.add(product(i)); slots.add(i); }
+        try (var session = new PatternContainerAccess.PlaceSession(inv, null, entries, slots, null)) {
+            finish(session);
+            check(session.placed() == 520 && session.leftover().isEmpty(), "Foreign ECO paste failed");
+        }
+        check(host.refreshes == 1 && host.batchesClosed(1), "Foreign ECO paste leaked batches");
+        try (var mutation = PatternContainerAccess.beginMutation(inv)) {
+            for (int i = 0; i < 520; i++) {
+                check(ItemStack.matches(entries.get(i), mutation.clearSlot(i)), "Foreign ECO cut lost " + i);
+            }
+        }
+        check(host.refreshes == 2 && host.batchesClosed(2), "Foreign ECO cut leaked batches");
+        System.out.println("PASS: cross-package private ECO record, 520-slot paste/cut and batch cleanup");
+    }
+
     private static void bulkPaste() throws Exception {
         List<ItemStack> entries = new ArrayList<>();
         List<Integer> slots = new ArrayList<>();
@@ -334,6 +479,73 @@ public final class PatternPasteRegression {
                     "Cleared pattern was lost after a notification failure");
         }
         System.out.println("PASS: mutations followed by callback failures preserve rollback/replacement records");
+    }
+
+    private static void payloadIsolation() throws Exception {
+        var registries = net.minecraft.core.RegistryAccess.fromRegistryOfRegistries(
+                net.minecraft.core.registries.BuiltInRegistries.REGISTRY);
+        List<ItemStack> patterns = new ArrayList<>();
+        for (int i = 0; i < 520; i++) patterns.add(product(i));
+        ItemStack tool = new ItemStack(Items.STICK);
+        var prepared = PatternToolData.prepareAppend(new net.minecraft.nbt.ListTag(), patterns, registries);
+        check(prepared.count() == 520 && prepared.compressed() != null, "Cannot prepare 520-stack payload");
+        check(PatternToolData.writeCompressed(tool, prepared.count(), prepared.compressed()), "Payload write failed");
+        PatternToolData.setOperation(tool, "isolation");
+        PatternToolData.setReplaceMode(tool, true);
+        CustomData before = tool.get(DataComponents.CUSTOM_DATA);
+        var payload = PatternToolData.payload(tool);
+        payload.compressed()[0] ^= 1;
+        check(before.equals(tool.get(DataComponents.CUSTOM_DATA)), "Payload snapshot aliases the live tool");
+        for (int i = 0; i < 1000; i++) {
+            check(PatternToolData.countHint(tool) == 520 && PatternToolData.count(tool) == 520
+                    && PatternToolData.hasStored(tool) && PatternToolData.isReplaceMode(tool)
+                    && "isolation".equals(PatternToolData.operation(tool)) && PatternToolData.invalidCount(tool) == 0
+                    && !PatternToolData.isLegacyFormat(tool), "Metadata changed after read");
+        }
+        check(before == tool.get(DataComponents.CUSTOM_DATA), "Metadata reads rewrote shared CustomData");
+        List<ItemStack> decoded = PatternToolData.load(tool, registries);
+        check(decoded.size() == 520, "Compressed roundtrip changed count");
+        for (int i = 0; i < 520; i++) check(ItemStack.matches(patterns.get(i), decoded.get(i)),
+                "Compressed roundtrip changed components: " + i);
+        ItemStack other = tool.copy();
+        PatternToolData.clearOperation(tool, "isolation");
+        check("isolation".equals(PatternToolData.operation(other)), "Metadata write mutated another stack");
+        check(PatternToolData.writeCompressed(tool, 0, new byte[0]) && !PatternToolData.hasStored(tool),
+                "Empty paste fast path did not clear the payload");
+        check(PatternToolData.countHint(other) == 520, "Empty write mutated the copied tool");
+        System.out.println("PASS: compressed 520-stack roundtrip, read-only metadata, snapshot isolation and empty writeback");
+    }
+
+    /** Only the in-memory transfer core; excludes real pattern decoding, saves, networking and ticks. */
+    private static void memoryTransferProbe() {
+        for (int count : new int[]{520, 4096, 10000}) {
+            List<ItemStack> entries = new ArrayList<>();
+            List<Integer> slots = new ArrayList<>();
+            Map<ItemStack, AEKey> outputs = new IdentityHashMap<>();
+            for (int i = 0; i < count; i++) {
+                ItemStack entry = product(i);
+                entries.add(entry);
+                slots.add(i);
+                outputs.put(entry, AEItemKey.of(entry));
+            }
+            long[] timings = new long[7];
+            for (int run = -3; run < timings.length; run++) {
+                Inventory inv = new Inventory(count, (slot, stack) -> true);
+                long start = System.nanoTime();
+                try (var session = new PatternContainerAccess.PlaceSession(inv, null, entries, slots, null, outputs)) {
+                    check(session.step(Integer.MAX_VALUE, Long.MAX_VALUE) && session.placed() == count,
+                            "Memory paste incomplete");
+                }
+                try (var mutation = PatternContainerAccess.beginMutation(inv)) {
+                    for (int i = 0; i < count; i++) check(mutation.clearSlot(i) != null, "Memory cut failed");
+                }
+                if (run >= 0) timings[run] = System.nanoTime() - start;
+            }
+            java.util.Arrays.sort(timings);
+            System.out.printf(java.util.Locale.ROOT,
+                    "PROBE (not in-game): %,d-slot paste+cut memory core median %.3f ms, 7 runs%n",
+                    count, timings[3] / 1_000_000.0);
+        }
     }
 
     private static void check(boolean condition, String message) {

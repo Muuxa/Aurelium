@@ -26,7 +26,9 @@ public final class NeoEcoAEMixinPlugin implements IMixinConfigPlugin {
 
     @Override
     public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
-        return present(NEOECOAE);
+        return present(NEOECOAE)
+                && present("cn/dancingsnow/neoecoae/grid/crafting/amount/ExactAmount.class")
+                && present("cn/dancingsnow/neoecoae/grid/crafting/display/terminal/ExactAmountSource.class");
     }
 
     private boolean present(String resource) {
